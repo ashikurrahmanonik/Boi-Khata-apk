@@ -1,10 +1,11 @@
+import type { CapacitorConfig } from '@capacitor/cli';
+
 // Capacitor configuration for completely offline Android APK packaging.
 // IMPORTANT: Never change appId after the first APK release, or updates will fail to preserve user data.
-const capacitorConfig = {
+const config: CapacitorConfig = {
   appId: 'com.boikhata.ledger',
   appName: 'বইখাতা',
   webDir: 'dist',
-  bundledWebRuntime: false,
   android: {
     allowMixedContent: false,
     captureInput: true,
@@ -15,4 +16,4 @@ const capacitorConfig = {
   },
 };
 
-export default capacitorConfig;
+export default config;

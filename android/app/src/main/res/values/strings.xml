@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">বইখাতা</string>
+    <string name="title_activity_main">বইখাতা</string>
+    <string name="package_name">com.boikhata.ledger</string>
+    <string name="custom_url_scheme">com.boikhata.ledger</string>
+</resources>

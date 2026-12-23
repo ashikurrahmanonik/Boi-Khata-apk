@@ -26,18 +26,22 @@ base64 -w 0 boikhata-release.jks > keystore.b64
 
 ## ২. নতুন Android APK তৈরি ও প্রকাশ করা
 
-নতুন ভার্সন প্রকাশ করতে শুধু একটি Git Tag পুশ করুন:
+নতুন APK স্বয়ংক্রিয়ভাবে তৈরি হবে:
+- `main` বা `master` ব্রাঞ্চে কোড পুশ করলে (Artifact হিসেবে আপলোড হবে), অথবা
+- Git Tag পুশ করলে (GitHub Release-এও যুক্ত হবে):
 
 ```bash
 git tag v2.0.1
 git push origin v2.0.1
 ```
 
-অথবা GitHub-এর **Actions → Build & Release Android APK → Run workflow** থেকে ম্যানুয়ালি বিল্ড করুন।
+অথবা GitHub-এর **Actions → Build Android APK → Run workflow** থেকে ম্যানুয়ালি বিল্ড করুন (ইচ্ছে হলে `create_release` চালু করে সরাসরি Release প্রকাশ করতে পারবেন)।
 
-বিল্ড শেষ হলে **GitHub Public Releases**-এ স্বয়ংক্রিয়ভাবে প্রকাশিত হবে:
-- `boikhata-v2.0.1.apk`
-- `version-manifest.json`
+বিল্ড ফাইল ডাউনলোড করবেন কোথায়:
+- প্রতিটি সফল বিল্ডে: **Actions → Build Android APK → সাম্প্রতিক Run → Artifacts** (`boikhata-android-apk-v...`)
+- ট্যাগ বা Release বিল্ডে: **Releases** পেজ থেকে:
+  - `boikhata-v<version>.apk`
+  - `version-manifest.json`
 
 ## ৩. অ্যাপের ভেতরে আপডেট সিস্টেম চালু করা
 
