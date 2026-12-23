@@ -7,6 +7,14 @@ export function toBnDigits(input: string | number): string {
   return String(input).replace(/\d/g, (d) => BN_DIGITS[Number(d)] ?? d);
 }
 
+/** Converts Bengali digits (০-৯) to ASCII digits (0-9) for reliable numeric parsing */
+export function fromBnDigits(input: string | number): string {
+  return String(input).replace(/[০-৯]/g, (ch) => {
+    const idx = BN_DIGITS.indexOf(ch);
+    return idx >= 0 ? String(idx) : ch;
+  });
+}
+
 export function formatClassLabel(className: string): string {
   return CLASS_DISPLAY_MAP[className] || className;
 }
@@ -29,7 +37,7 @@ export function buildPriceKey(
 }
 
 export function parseOptionalNumber(raw: string): number | null {
-  const trimmed = raw.trim();
+  const trimmed = fromBnDigits(raw).replace(/,/g, '').trim();
   if (trimmed === '') return null;
   const num = Number(trimmed);
   if (!Number.isFinite(num) || num < 0) return null;

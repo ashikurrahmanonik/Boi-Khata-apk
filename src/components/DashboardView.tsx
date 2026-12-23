@@ -69,20 +69,22 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     return { todayTotal, todayBooks, monthTotal, monthBooks, allTotal, allBooks };
   }, [accountSales]);
 
-  const filteredRecent = useMemo(() => {
+  const filteredAll = useMemo(() => {
     const { start, end } = resolveDatePreset(datePreset, customStart, customEnd);
     return sortSalesNewestFirst(
       accountSales.filter((s) => isSaleInRange(s.date, start, end))
-    ).slice(0, 12);
+    );
   }, [accountSales, datePreset, customStart, customEnd]);
+
+  const filteredRecent = useMemo(() => filteredAll.slice(0, 12), [filteredAll]);
 
   const filteredTotals = useMemo(
     () =>
-      filteredRecent.reduce(
+      filteredAll.reduce(
         (acc, s) => ({ amount: acc.amount + s.totalAmount, qty: acc.qty + s.totalQuantity }),
         { amount: 0, qty: 0 }
       ),
-    [filteredRecent]
+    [filteredAll]
   );
 
   const statCards = [
@@ -177,8 +179,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="min-w-0">
               <h2 className="text-base font-semibold text-slate-900">সাম্প্রতিক বিক্রয়</h2>
               <div className="text-xs text-slate-500 mt-0.5 tabular-nums break-words">
-                {formatQtyBn(filteredRecent.length)}টি দেখানো হচ্ছে ·{' '}
-                {formatQtyBn(filteredTotals.qty)}টি বই ·{' '}
+                {filteredAll.length > filteredRecent.length
+                  ? `${formatQtyBn(filteredRecent.length)} / ${formatQtyBn(filteredAll.length)}টি দেখানো হচ্ছে`
+                  : `${formatQtyBn(filteredAll.length)}টি দেখানো হচ্ছে`}{' '}
+                · {formatQtyBn(filteredTotals.qty)}টি বই ·{' '}
                 {formatBDT(filteredTotals.amount, currencySymbol)}
               </div>
             </div>

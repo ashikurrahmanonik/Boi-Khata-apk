@@ -240,7 +240,18 @@ export interface HydratedState {
   priceListConfig: PriceListConfig;
 }
 
+async function requestPersistentStorage(): Promise<void> {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage?.persist) {
+      await navigator.storage.persist();
+    }
+  } catch {
+    // Ignore on WebViews/browsers that do not expose persistent storage permission
+  }
+}
+
 export async function loadAllData(): Promise<HydratedState> {
+  void requestPersistentStorage();
   const db = await openDatabase();
 
   let [

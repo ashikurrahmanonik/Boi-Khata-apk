@@ -30,7 +30,7 @@ export const SaleDetailModal: React.FC<SaleDetailModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full sm:max-w-lg rounded-t-2xl sm:rounded-2xl bg-white border border-slate-200 max-h-[88vh] flex flex-col shadow-xl"
+        className="w-full sm:max-w-lg rounded-t-2xl sm:rounded-2xl bg-white border border-slate-200 max-h-[88dvh] flex flex-col shadow-xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="w-10 h-1 bg-slate-200 rounded-full mx-auto mt-2.5 sm:hidden" />

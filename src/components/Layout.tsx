@@ -126,9 +126,9 @@ export const Layout: React.FC<LayoutProps> = ({
         </div>
       </aside>
 
-      {/* Mobile Top Bar (52px height) */}
-      <header className="lg:hidden sticky top-0 z-30 h-[52px] bg-white/95 backdrop-blur-md border-b border-slate-200 px-3 flex items-center justify-between gap-2 no-print">
-        <div className="flex items-center gap-2 min-w-0">
+      {/* Mobile Top Bar */}
+      <header className="lg:hidden sticky top-0 z-30 min-h-[52px] pt-safe bg-white/95 backdrop-blur-md border-b border-slate-200 px-3 flex items-center justify-between gap-2 no-print">
+        <div className="flex items-center gap-2 min-w-0 py-2">
           <div className="h-7 w-7 rounded-md bg-emerald-900 text-white flex items-center justify-center shrink-0">
             <BookOpen className="h-3.5 w-3.5" />
           </div>
@@ -156,15 +156,15 @@ export const Layout: React.FC<LayoutProps> = ({
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 min-w-0 w-full pb-20 lg:pb-10">
+      <main className="flex-1 min-w-0 w-full pb-[calc(76px+env(safe-area-inset-bottom,0px))] lg:pb-10">
         <div className="w-full max-w-[1280px] mx-auto px-3.5 sm:px-6 lg:px-8 py-4 sm:py-5 lg:py-7 print:max-w-none print:p-0">
           {children}
         </div>
       </main>
 
-      {/* Mobile Bottom Navigation Bar (60px height) */}
+      {/* Mobile Bottom Navigation Bar */}
       <nav
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-[60px] bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-5 items-center pb-safe no-print"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 min-h-[60px] pt-1 pb-[max(0.35rem,env(safe-area-inset-bottom))] bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-5 items-center no-print"
         aria-label="মোবাইল মেনু"
       >
         {MOBILE_PRIMARY_TABS.map((id) => {
@@ -176,11 +176,11 @@ export const Layout: React.FC<LayoutProps> = ({
               key={id}
               type="button"
               onClick={() => handleNavClick(id)}
-              className={`h-full min-h-[44px] flex flex-col items-center justify-center gap-0.5 px-1 transition-colors ${
+              className={`h-full min-h-[48px] flex flex-col items-center justify-center gap-0.5 px-1 transition-colors ${
                 isActive ? 'text-emerald-900' : 'text-slate-500 hover:text-slate-900'
               }`}
             >
-              <Icon className="h-[19px] w-[19px]" />
+              <Icon className="h-[19px] w-[19px] shrink-0" />
               <span className="text-[11px] font-medium leading-tight truncate max-w-full">
                 {item.shortLabel}
               </span>
@@ -191,11 +191,11 @@ export const Layout: React.FC<LayoutProps> = ({
         <button
           type="button"
           onClick={() => setMoreOpen(true)}
-          className={`h-full min-h-[44px] flex flex-col items-center justify-center gap-0.5 px-1 transition-colors ${
+          className={`h-full min-h-[48px] flex flex-col items-center justify-center gap-0.5 px-1 transition-colors ${
             isMoreTabActive ? 'text-emerald-900' : 'text-slate-500 hover:text-slate-900'
           }`}
         >
-          <Menu className="h-[19px] w-[19px]" />
+          <Menu className="h-[19px] w-[19px] shrink-0" />
           <span className="text-[11px] font-medium leading-tight">আরও</span>
         </button>
       </nav>

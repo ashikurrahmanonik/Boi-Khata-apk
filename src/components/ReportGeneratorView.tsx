@@ -1,5 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Download, FileSpreadsheet, Printer, SlidersHorizontal } from 'lucide-react';
+import {
+  CheckCircle2,
+  Download,
+  FileSpreadsheet,
+  Printer,
+  Share2,
+  SlidersHorizontal,
+  AlertTriangle,
+} from 'lucide-react';
 import {
   AccountId,
   AppSettings,
@@ -25,7 +33,13 @@ import {
   sortSalesNewestFirst,
   toBnDigits,
 } from '../lib/pricing';
-import { csvEscape, downloadPrintableHtml, triggerFileDownload } from '../lib/export';
+import {
+  csvEscape,
+  downloadPrintableHtml,
+  printDocument,
+  shareExportedFile,
+  triggerFileDownload,
+} from '../lib/export';
 
 interface ReportGeneratorViewProps {
   sales: SaleRecord[];
@@ -35,6 +49,7 @@ interface ReportGeneratorViewProps {
   settings: AppSettings;
   reportPrefs: ReportPreferences;
   onSaveReportPrefs: (prefs: ReportPreferences) => void;
+  onNotify?: (text: string, type?: 'ok' | 'error') => void;
 }
 
 const REPORT_TYPES: Array<{ id: ReportType; label: string }> = [
@@ -72,6 +87,7 @@ export const ReportGeneratorView: React.FC<ReportGeneratorViewProps> = ({
   settings,
   reportPrefs,
   onSaveReportPrefs,
+  onNotify,
 }) => {
   const [prefs, setPrefs] = useState<ReportPreferences>(reportPrefs);
   const [startDate, setStartDate] = useState<string>(() => getMonthRange(0).start);
@@ -80,6 +96,11 @@ export const ReportGeneratorView: React.FC<ReportGeneratorViewProps> = ({
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [publisherFilter, setPublisherFilter] = useState('all');
   const [showControlsMobile, setShowControlsMobile] = useState(true);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [actionStatus, setActionStatus] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
   const previewRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -224,17 +245,14 @@ export const ReportGeneratorView: React.FC<ReportGeneratorViewProps> = ({
       ? `${formatDateDisplay(endDate)} পর্যন্ত`
       : 'সব তারিখ';
 
-  const handleDownloadHtml = () => {
-    if (!previewRef.current) return;
-    downloadPrintableHtml(
-      prefs.title || 'বিক্রয় রিপোর্ট',
-      previewRef.current.innerHTML,
-      pageSizeCss,
-      `boikhata-report-${getTodayISO()}.html`
-    );
+  const getCleanPreviewHtml = (): string => {
+    if (!previewRef.current) return '';
+    const clone = previewRef.current.cloneNode(true) as HTMLElement;
+    clone.querySelectorAll('.no-print').forEach((el) => el.remove());
+    return clone.innerHTML;
   };
 
-  const handleDownloadCsv = () => {
+  const buildCsvContent = (): string => {
     const header = [
       'তারিখ',
       'হিসাব',
@@ -266,12 +284,100 @@ export const ReportGeneratorView: React.FC<ReportGeneratorViewProps> = ({
           .join(',')
       );
     }
-    // Add UTF-8 BOM so Excel/WPS displays Bengali cleanly
-    triggerFileDownload(
-      `\uFEFF${lines.join('\r\n')}`,
-      `boikhata-report-${getTodayISO()}.csv`,
-      'text/csv;charset=utf-8'
-    );
+    return `\uFEFF${lines.join('\r\n')}`;
+  };
+
+  const notify = (text: string, type: 'success' | 'error') => {
+    setActionStatus({ type, text });
+    onNotify?.(text, type === 'error' ? 'error' : 'ok');
+  };
+
+  const handlePrintPdf = async () => {
+    const innerHtml = getCleanPreviewHtml();
+    if (!innerHtml) return;
+    setBusyAction('print');
+    try {
+      const res = await printDocument({
+        title: prefs.title || 'বিক্রয় রিপোর্ট',
+        innerHtml,
+        pageCss: pageSizeCss,
+        paperSize: prefs.paperSize,
+        orientation: prefs.orientation,
+        widthMm: paper.width,
+        heightMm: paper.height,
+        fontSizePx: effectiveFontSize,
+        jobName: `boikhata-report-${getTodayISO()}`,
+      });
+      if (res.ok) {
+        notify(
+          res.native
+            ? 'প্রিন্ট সার্ভিস খোলা হয়েছে। প্রিন্ট অথবা "Save as PDF" নির্বাচন করুন।'
+            : 'প্রিন্ট / PDF ডায়ালগ খোলা হয়েছে।',
+          'success'
+        );
+      } else {
+        notify(res.error || 'প্রিন্ট বা PDF চালু করা যায়নি।', 'error');
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDownloadHtml = async () => {
+    const innerHtml = getCleanPreviewHtml();
+    if (!innerHtml) return;
+    setBusyAction('html');
+    try {
+      const res = await downloadPrintableHtml(
+        prefs.title || 'বিক্রয় রিপোর্ট',
+        innerHtml,
+        pageSizeCss,
+        `boikhata-report-${getTodayISO()}.html`,
+        effectiveFontSize
+      );
+      if (res.ok) {
+        notify(`রিপোর্ট সংরক্ষিত হয়েছে: ${res.location || res.filename}`, 'success');
+      } else {
+        notify(res.error || 'রিপোর্ট সংরক্ষণ করা যায়নি।', 'error');
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDownloadCsv = async () => {
+    setBusyAction('csv');
+    try {
+      const res = await triggerFileDownload(
+        buildCsvContent(),
+        `boikhata-report-${getTodayISO()}.csv`,
+        'text/csv;charset=utf-8'
+      );
+      if (res.ok) {
+        notify(`CSV সংরক্ষিত হয়েছে: ${res.location || res.filename}`, 'success');
+      } else {
+        notify(res.error || 'CSV ডাউনলোড করা যায়নি।', 'error');
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleShareCsv = async () => {
+    setBusyAction('share');
+    try {
+      const res = await shareExportedFile(
+        buildCsvContent(),
+        `boikhata-report-${getTodayISO()}.csv`,
+        'text/csv;charset=utf-8',
+        prefs.title || 'বিক্রয় রিপোর্ট (CSV)'
+      );
+      if (!res.ok) {
+        notify(res.error || 'রিপোর্ট শেয়ার করা যায়নি।', 'error');
+      }
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const sym = settings.currencySymbol || '৳';
@@ -301,30 +407,60 @@ export const ReportGeneratorView: React.FC<ReportGeneratorViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={handleDownloadCsv}
-            className="min-h-[42px] inline-flex items-center gap-1.5 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50"
+            disabled={busyAction !== null}
+            onClick={() => void handleDownloadCsv()}
+            className="min-h-[42px] inline-flex items-center gap-1.5 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-60"
           >
             <FileSpreadsheet className="h-4 w-4" />
             CSV
           </button>
           <button
             type="button"
-            onClick={handleDownloadHtml}
-            className="min-h-[42px] inline-flex items-center gap-1.5 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50"
+            disabled={busyAction !== null}
+            onClick={() => void handleShareCsv()}
+            className="min-h-[42px] inline-flex items-center gap-1.5 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-60"
           >
-            <Download className="h-4 w-4" />
-            রিপোর্ট সংরক্ষণ
+            <Share2 className="h-4 w-4" />
+            শেয়ার
           </button>
           <button
             type="button"
-            onClick={() => window.print()}
-            className="min-h-[42px] inline-flex items-center gap-1.5 px-4 text-sm font-medium text-white bg-emerald-900 rounded-lg hover:bg-emerald-950"
+            disabled={busyAction !== null}
+            onClick={() => void handleDownloadHtml()}
+            className="min-h-[42px] inline-flex items-center gap-1.5 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-60"
+          >
+            <Download className="h-4 w-4" />
+            {busyAction === 'html' ? 'সংরক্ষণ হচ্ছে...' : 'রিপোর্ট সংরক্ষণ'}
+          </button>
+          <button
+            type="button"
+            disabled={busyAction !== null}
+            onClick={() => void handlePrintPdf()}
+            className="min-h-[42px] inline-flex items-center gap-1.5 px-4 text-sm font-medium text-white bg-emerald-900 rounded-lg hover:bg-emerald-950 disabled:opacity-60"
           >
             <Printer className="h-4 w-4" />
-            প্রিন্ট / PDF
+            {busyAction === 'print' ? 'প্রস্তুত হচ্ছে...' : 'প্রিন্ট / PDF'}
           </button>
         </div>
       </div>
+
+      {actionStatus && (
+        <div
+          role={actionStatus.type === 'error' ? 'alert' : 'status'}
+          className={`flex items-start gap-2 rounded-xl px-4 py-2.5 text-xs sm:text-sm border no-print ${
+            actionStatus.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+              : 'bg-red-50 border-red-200 text-red-900'
+          }`}
+        >
+          {actionStatus.type === 'success' ? (
+            <CheckCircle2 className="h-4 w-4 text-emerald-800 shrink-0 mt-0.5" />
+          ) : (
+            <AlertTriangle className="h-4 w-4 text-red-700 shrink-0 mt-0.5" />
+          )}
+          <span className="break-words">{actionStatus.text}</span>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start print:block">
         {/* Options Panel */}
@@ -628,16 +764,19 @@ export const ReportGeneratorView: React.FC<ReportGeneratorViewProps> = ({
             প্রিভিউ ({prefs.paperSize === PaperSize.Custom ? `${toBnDigits(paper.width)}×${toBnDigits(paper.height)} মিমি` : `${prefs.paperSize} ${prefs.orientation === Orientation.Portrait ? 'পোর্ট্রেট' : 'ল্যান্ডস্কেপ'}`}) · {formatQtyBn(data.rows.length)}টি সারি
           </div>
 
-          <div
-            ref={previewRef}
-            className="print-document w-full bg-white border border-slate-300 shadow-sm rounded-md text-slate-900 overflow-hidden"
-            style={{
-              maxWidth: `${Math.round(paper.width * 3.78)}px`,
-              padding: `clamp(14px, 3.5vw, ${Math.max(16, Math.round(prefs.marginMm * 2.2))}px)`,
-              fontSize: `${effectiveFontSize}px`,
-              lineHeight: 1.5,
-            }}
-          >
+          <div className="w-full max-w-full overflow-x-auto pb-2 print:overflow-visible print:pb-0">
+            <div
+              ref={previewRef}
+              className="print-document mx-auto bg-white border border-slate-300 shadow-sm rounded-md text-slate-900 overflow-hidden"
+              style={{
+                width: '100%',
+                minWidth: prefs.sections.saleDetails ? 'min(100%, 480px)' : '100%',
+                maxWidth: `${Math.round(paper.width * 3.78)}px`,
+                padding: `clamp(14px, 3.5vw, ${Math.max(16, Math.round(prefs.marginMm * 2.2))}px)`,
+                fontSize: `${effectiveFontSize}px`,
+                lineHeight: 1.5,
+              }}
+            >
             <header
               style={{
                 borderBottom: '1.5px solid #0f172a',
@@ -946,6 +1085,7 @@ export const ReportGeneratorView: React.FC<ReportGeneratorViewProps> = ({
               <span>{prefs.footerText || ''}</span>
               <span>প্রিন্টের তারিখ: {formatDateDisplay(getTodayISO())}</span>
             </footer>
+            </div>
           </div>
         </div>
       </div>

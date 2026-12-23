@@ -1011,7 +1011,7 @@ export const BookPricesView: React.FC<BookPricesViewProps> = ({
                         {total !== null ? formatBDT(total, currencySymbol) : ''}
                       </span>
                     </div>
-                    <div className="flex items-center justify-between text-xs text-slate-600 tabular-nums">
+                    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs text-slate-600 tabular-nums">
                       <span>গাইড: {guideFinal !== null ? formatBDT(guideFinal, currencySymbol) : '—'}</span>
                       <span>
                         গ্রামার ও ব্যাকরণ:{' '}
@@ -1154,7 +1154,7 @@ export const BookPricesView: React.FC<BookPricesViewProps> = ({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2 self-end sm:self-auto">
+                    <div className="flex flex-wrap items-center justify-end gap-2 self-end sm:self-auto">
                       <input
                         type="number"
                         inputMode="decimal"

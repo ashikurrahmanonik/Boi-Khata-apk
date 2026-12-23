@@ -6,6 +6,8 @@ import {
   BookCategory,
   BookType,
   CustomPriceItem,
+  Orientation,
+  PaperSize,
   PriceEntry,
   PriceListConfig,
   Publisher,
@@ -14,7 +16,16 @@ import {
   UpdateManifest,
 } from '../types';
 import { APP_NAME, APP_VERSION, SCHEMA_VERSION } from './defaults';
+import {
+  isNativeAndroid,
+  nativePrintHtml,
+  nativeSaveFile,
+  nativeShareFile,
+  SaveFileResult,
+} from './native';
 import { getSaleFingerprint, getTodayISO } from './pricing';
+
+export type { SaveFileResult };
 
 export function buildBackupPayload(state: {
   sales: SaleRecord[];
@@ -44,22 +55,116 @@ export function buildBackupPayload(state: {
   };
 }
 
-export function triggerFileDownload(content: string, filename: string, mimeType: string): void {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+/**
+ * Saves a text/binary file reliably on both Android APK (MediaStore Downloads/BoikHata,
+ * never overwriting existing files) and standard web browsers (Blob anchor download).
+ */
+export async function triggerFileDownload(
+  content: string,
+  filename: string,
+  mimeType: string
+): Promise<SaveFileResult> {
+  if (isNativeAndroid()) {
+    try {
+      const res = await nativeSaveFile({
+        filename,
+        content,
+        mimeType,
+        isBase64: false,
+      });
+      return {
+        ok: Boolean(res?.ok),
+        filename: res?.filename || filename,
+        location: res?.location || `Downloads/BoikHata/${res?.filename || filename}`,
+        uri: res?.uri,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        filename,
+        error: err instanceof Error ? err.message : 'ফাইলে সংরক্ষণ করা যায়নি।',
+      };
+    }
+  }
+
+  try {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    return {
+      ok: true,
+      filename,
+      location: filename,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      filename,
+      error: err instanceof Error ? err.message : 'ডাউনলোড শুরু করা যায়নি।',
+    };
+  }
 }
 
-export function downloadJsonBackup(payload: BackupPayload): void {
+/**
+ * Shares a generated file via Android Share Sheet (WhatsApp, Drive, Telegram, Files)
+ * or falls back to standard download on web browsers.
+ */
+export async function shareExportedFile(
+  content: string,
+  filename: string,
+  mimeType: string,
+  title: string
+): Promise<SaveFileResult> {
+  if (isNativeAndroid()) {
+    try {
+      const res = await nativeShareFile({
+        filename,
+        content,
+        mimeType,
+        isBase64: false,
+        title,
+      });
+      return {
+        ok: Boolean(res?.ok),
+        filename: res?.filename || filename,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        filename,
+        error: err instanceof Error ? err.message : 'ফাইল শেয়ার করা যায়নি।',
+      };
+    }
+  }
+
+  return triggerFileDownload(content, filename, mimeType);
+}
+
+export async function downloadJsonBackup(payload: BackupPayload): Promise<SaveFileResult> {
   const dateStr = getTodayISO();
   const json = JSON.stringify(payload, null, 2);
-  triggerFileDownload(json, `boikhata-backup-${dateStr}.json`, 'application/json;charset=utf-8');
+  return triggerFileDownload(
+    json,
+    `boikhata-backup-${dateStr}.json`,
+    'application/json;charset=utf-8'
+  );
+}
+
+export async function shareJsonBackup(payload: BackupPayload): Promise<SaveFileResult> {
+  const dateStr = getTodayISO();
+  const json = JSON.stringify(payload, null, 2);
+  return shareExportedFile(
+    json,
+    `boikhata-backup-${dateStr}.json`,
+    'application/json;charset=utf-8',
+    'বইখাতা ব্যাকআপ শেয়ার করুন'
+  );
 }
 
 function isObject(val: unknown): val is Record<string, unknown> {
@@ -209,40 +314,171 @@ export function csvEscape(value: string | number | null | undefined): string {
   return str;
 }
 
-/** Fully offline standalone printable HTML report (uses local Bengali font fallbacks, zero external CDN dependency) */
-export function downloadPrintableHtml(
-  title: string,
-  innerHtml: string,
-  pageCss: string,
-  filename: string
-): void {
-  const safeTitle = title
+/**
+ * Extracts active @font-face rules for bundled Noto Sans Bengali fonts.
+ * Uses relative `assets/...` URLs for Capacitor's offline `file:///android_asset/public/` print WebView.
+ */
+function collectBundledFontFaceCssForAndroid(): string {
+  const rules: string[] = [];
+  try {
+    for (const sheet of Array.from(document.styleSheets)) {
+      let cssRules: CSSRuleList | null = null;
+      try {
+        cssRules = sheet.cssRules;
+      } catch {
+        continue;
+      }
+      if (!cssRules) continue;
+      for (const rule of Array.from(cssRules)) {
+        if (rule.cssText && rule.cssText.startsWith('@font-face') && rule.cssText.includes('Noto Sans Bengali')) {
+          // Rewrite root-relative `/assets/...` to relative `assets/...` so file:///android_asset/public/ resolves it offline
+          const rewritten = rule.cssText
+            .replace(/url\((['"]?)\/assets\//g, 'url($1assets/');
+          rules.push(rewritten);
+        }
+      }
+    }
+  } catch {
+    // Fallback cleanly to system Bengali fonts if stylesheet inspection fails
+  }
+  return rules.join('\n');
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+/**
+ * Builds self-contained base64 @font-face CSS (400 & 700 weights of Noto Sans Bengali)
+ * so downloaded standalone HTML reports display crisp Bengali offline in any viewer.
+ */
+async function buildEmbeddedBengaliFontCss(): Promise<string> {
+  const fontRules: string[] = [];
+  const wantedWeights = new Set(['400', '700']);
+  const seen = new Set<string>();
+
+  try {
+    for (const sheet of Array.from(document.styleSheets)) {
+      let cssRules: CSSRuleList | null = null;
+      try {
+        cssRules = sheet.cssRules;
+      } catch {
+        continue;
+      }
+      if (!cssRules) continue;
+
+      for (const rule of Array.from(cssRules)) {
+        const text = rule.cssText || '';
+        if (!text.startsWith('@font-face') || !text.includes('Noto Sans Bengali')) continue;
+        // Pick Bengali subset only to keep exported HTML lightweight (~90KB)
+        if (!text.includes('bengali')) continue;
+        const weightMatch = text.match(/font-weight:\s*(\d+)/);
+        const weight = weightMatch ? weightMatch[1] : '';
+        if (!wantedWeights.has(weight) || seen.has(weight)) continue;
+
+        const woff2Match = text.match(/url\(['"]?([^'")]+?\.woff2)['"]?\)/);
+        if (!woff2Match) continue;
+        const fontUrl = woff2Match[1];
+
+        try {
+          const resp = await fetch(fontUrl);
+          if (!resp.ok) continue;
+          const b64 = arrayBufferToBase64(await resp.arrayBuffer());
+          const unicodeMatch = text.match(/unicode-range:\s*([^;]+);/);
+          const unicodeCss = unicodeMatch ? `unicode-range: ${unicodeMatch[1]};` : '';
+          fontRules.push(
+            `@font-face { font-family: "Noto Sans Bengali"; font-style: normal; font-weight: ${weight}; font-display: block; src: url(data:font/woff2;base64,${b64}) format("woff2"); ${unicodeCss} }`
+          );
+          seen.add(weight);
+        } catch {
+          // Ignore individual font fetch failure and fall back to local system font
+        }
+      }
+    }
+  } catch {
+    return '';
+  }
+
+  return fontRules.join('\n');
+}
+
+function escapeHtmlText(text: string): string {
+  return text
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
+}
 
-  const doc = `<!doctype html>
+export function buildPrintableDocumentHtml(options: {
+  title: string;
+  innerHtml: string;
+  pageCss: string;
+  fontCss?: string;
+  includeToolbar?: boolean;
+  fontSizePx?: number;
+  lineHeight?: number;
+  paddingCss?: string;
+}): string {
+  const safeTitle = escapeHtmlText(options.title);
+  const toolbar = options.includeToolbar
+    ? `<div class="print-bar">
+    <button class="print-btn" onclick="window.print()">প্রিন্ট / PDF সংরক্ষণ করুন</button>
+  </div>`
+    : '';
+
+  return `<!doctype html>
 <html lang="bn">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>${safeTitle}</title>
   <style>
+    ${options.fontCss || ''}
     * { box-sizing: border-box; }
-    body {
-      font-family: "Noto Sans Bengali", "Hind Siliguri", "SolaimanLipi", "Kalpurush", system-ui, sans-serif;
-      color: #0f172a;
-      background: #ffffff;
+    html, body {
       margin: 0;
-      padding: 16px;
-      line-height: 1.5;
+      padding: 0;
+      background: #ffffff;
+      color: #0f172a;
+      font-family: "Noto Sans Bengali", "Hind Siliguri", "SolaimanLipi", "Kalpurush", system-ui, sans-serif;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+      line-height: ${options.lineHeight ?? 1.5};
+      font-size: ${options.fontSizePx ? `${options.fontSizePx}px` : '12px'};
     }
-    table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+    body {
+      padding: ${options.includeToolbar ? '16px' : options.paddingCss || '0'};
+    }
+    .doc-wrap {
+      width: 100%;
+      max-width: 100%;
+      margin: 0 auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: fixed;
+    }
     thead { display: table-header-group; }
     tfoot { display: table-row-group; }
-    tr { break-inside: avoid; page-break-inside: avoid; }
-    th, td { overflow-wrap: anywhere; word-break: break-word; }
+    tr, .print-keep-together {
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+    th, td {
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
     .tabular-nums { font-variant-numeric: tabular-nums; }
+    .no-print { display: none !important; }
+    .print\:inline { display: inline !important; }
     .print-bar {
       display: flex;
       justify-content: flex-end;
@@ -261,20 +497,106 @@ export function downloadPrintableHtml(
       font-weight: 600;
       cursor: pointer;
     }
-    ${pageCss}
+    ${options.pageCss}
     @media print {
-      body { padding: 0; }
+      html, body { padding: 0 !important; background: #ffffff !important; }
       .print-bar { display: none !important; }
     }
   </style>
 </head>
 <body>
-  <div class="print-bar">
-    <button class="print-btn" onclick="window.print()">প্রিন্ট / PDF সংরক্ষণ করুন</button>
-  </div>
-  ${innerHtml}
+  ${toolbar}
+  <div class="doc-wrap">${options.innerHtml}</div>
 </body>
 </html>`;
+}
 
-  triggerFileDownload(doc, filename, 'text/html;charset=utf-8');
+export interface PrintDocumentOptions {
+  title: string;
+  innerHtml: string;
+  pageCss: string;
+  paperSize: PaperSize;
+  orientation: Orientation;
+  widthMm?: number;
+  heightMm?: number;
+  fontSizePx?: number;
+  jobName?: string;
+}
+
+/**
+ * Opens Android's native Print Service (with live PDF preview, Save as PDF, and Printer picker)
+ * on Capacitor Android APK, or falls back to window.print() on desktop/mobile web browsers.
+ */
+export async function printDocument(
+  options: PrintDocumentOptions
+): Promise<{ ok: boolean; native: boolean; error?: string }> {
+  if (isNativeAndroid()) {
+    try {
+      const fontCss = collectBundledFontFaceCssForAndroid();
+      const html = buildPrintableDocumentHtml({
+        title: options.title,
+        innerHtml: options.innerHtml,
+        pageCss: options.pageCss,
+        fontCss,
+        includeToolbar: false,
+        fontSizePx: options.fontSizePx,
+      });
+
+      const nativePaper: 'A4' | 'A5' | 'custom' =
+        options.paperSize === PaperSize.A4
+          ? 'A4'
+          : options.paperSize === PaperSize.Custom
+          ? 'custom'
+          : 'A5';
+
+      await nativePrintHtml({
+        html,
+        jobName: options.jobName || options.title || 'BoikHata-Report',
+        paperSize: nativePaper,
+        orientation: options.orientation === Orientation.Landscape ? 'landscape' : 'portrait',
+        widthMm: options.widthMm,
+        heightMm: options.heightMm,
+      });
+
+      return { ok: true, native: true };
+    } catch (err) {
+      return {
+        ok: false,
+        native: true,
+        error: err instanceof Error ? err.message : 'Android Print Service খোলা যায়নি।',
+      };
+    }
+  }
+
+  try {
+    window.print();
+    return { ok: true, native: false };
+  } catch (err) {
+    return {
+      ok: false,
+      native: false,
+      error: err instanceof Error ? err.message : 'প্রিন্ট শুরু করা যায়নি।',
+    };
+  }
+}
+
+/** Fully offline standalone printable HTML report with embedded Bengali fonts when available */
+export async function downloadPrintableHtml(
+  title: string,
+  innerHtml: string,
+  pageCss: string,
+  filename: string,
+  fontSizePx?: number
+): Promise<SaveFileResult> {
+  const fontCss = await buildEmbeddedBengaliFontCss();
+  const doc = buildPrintableDocumentHtml({
+    title,
+    innerHtml,
+    pageCss,
+    fontCss,
+    includeToolbar: true,
+    fontSizePx,
+  });
+
+  return triggerFileDownload(doc, filename, 'text/html;charset=utf-8');
 }

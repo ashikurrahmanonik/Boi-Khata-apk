@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -6,6 +6,7 @@ import {
   ExternalLink,
   RefreshCw,
   Save,
+  Share2,
   Smartphone,
   Trash2,
   Upload,
@@ -29,6 +30,7 @@ import { compareVersions, formatBackupAge, toBnDigits } from '../lib/pricing';
 import {
   buildBackupPayload,
   downloadJsonBackup,
+  shareJsonBackup,
   validateAndPreviewBackup,
   validateUpdateManifest,
 } from '../lib/export';
@@ -81,6 +83,11 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
+  // Sync local form whenever settings are restored from backup or reset
+  useEffect(() => {
+    setFormSettings(settings);
+  }, [settings]);
+
   // App Update Checker states
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<
@@ -90,8 +97,8 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
     | { kind: 'error'; message: string }
   >(null);
 
-  const handleExport = () => {
-    const payload = buildBackupPayload({
+  const createPayload = () =>
+    buildBackupPayload({
       sales,
       priceEntries,
       customPriceItems,
@@ -105,14 +112,53 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
       reportPreferences,
       priceListConfig,
     });
-    downloadJsonBackup(payload);
-    onMarkBackupComplete(payload.exportedAt);
-    setStatusMessage({
-      type: 'success',
-      text: `সম্পূর্ণ ব্যাকআপ ডাউনলোড হয়েছে (${toBnDigits(sales.length)}টি বিক্রয়, ${toBnDigits(
-        priceEntries.length
-      )}টি মূল্য, ${toBnDigits(customPriceItems.length)}টি কভার পেপার)।`,
-    });
+
+  const handleExport = async () => {
+    setBusy(true);
+    try {
+      const payload = createPayload();
+      const res = await downloadJsonBackup(payload);
+      if (res.ok) {
+        onMarkBackupComplete(payload.exportedAt);
+        setStatusMessage({
+          type: 'success',
+          text: `সম্পূর্ণ ব্যাকআপ সংরক্ষিত হয়েছে (${res.location || res.filename}) — ${toBnDigits(
+            sales.length
+          )}টি বিক্রয়, ${toBnDigits(priceEntries.length)}টি মূল্য, ${toBnDigits(
+            customPriceItems.length
+          )}টি কভার পেপার।`,
+        });
+      } else {
+        setStatusMessage({
+          type: 'error',
+          text: res.error || 'ব্যাকআপ ফাইল সংরক্ষণ করা যায়নি।',
+        });
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleShareBackup = async () => {
+    setBusy(true);
+    try {
+      const payload = createPayload();
+      const res = await shareJsonBackup(payload);
+      if (res.ok) {
+        onMarkBackupComplete(payload.exportedAt);
+        setStatusMessage({
+          type: 'success',
+          text: 'ব্যাকআপ শেয়ার মেনু খোলা হয়েছে। Drive, WhatsApp বা ফাইলে সংরক্ষণ করুন।',
+        });
+      } else {
+        setStatusMessage({
+          type: 'error',
+          text: res.error || 'ব্যাকআপ শেয়ার করা যায়নি।',
+        });
+      }
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -308,11 +354,12 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
           </div>
         )}
 
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
-            onClick={handleExport}
-            className="min-h-[46px] inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-950"
+            disabled={busy}
+            onClick={() => void handleExport()}
+            className="min-h-[46px] inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-950 disabled:opacity-60"
           >
             <Download className="h-4 w-4" />
             ব্যাকআপ ডাউনলোড (JSON)
@@ -320,8 +367,19 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
 
           <button
             type="button"
+            disabled={busy}
+            onClick={() => void handleShareBackup()}
+            className="min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-emerald-950 bg-emerald-50 border border-emerald-900/20 rounded-xl hover:bg-emerald-100 disabled:opacity-60"
+          >
+            <Share2 className="h-4 w-4" />
+            শেয়ার করুন
+          </button>
+
+          <button
+            type="button"
+            disabled={busy}
             onClick={() => fileInputRef.current?.click()}
-            className="min-h-[46px] inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-medium text-slate-800 bg-white border border-slate-300 rounded-xl hover:bg-slate-50"
+            className="min-h-[46px] inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-medium text-slate-800 bg-white border border-slate-300 rounded-xl hover:bg-slate-50 disabled:opacity-60"
           >
             <Upload className="h-4 w-4" />
             ব্যাকআপ আপলোড করুন
@@ -329,7 +387,7 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
           <input
             ref={fileInputRef}
             type="file"
-            accept=".json,application/json"
+            accept=".json,application/json,text/plain"
             onChange={handleFileChange}
             className="hidden"
           />
@@ -493,8 +551,9 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
             </button>
             <button
               type="button"
-              onClick={handleExport}
-              className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50"
+              disabled={busy}
+              onClick={() => void handleExport()}
+              className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-60"
             >
               <Download className="h-3.5 w-3.5" />
               আপডেটের আগে ব্যাকআপ নিন

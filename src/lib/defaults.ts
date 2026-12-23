@@ -12,8 +12,8 @@ import {
 
 export const APP_NAME = 'বইখাতা';
 export const APP_ID = 'com.boikhata.ledger';
-export const APP_VERSION = '2.0.0';
-export const APP_VERSION_CODE = 2;
+export const APP_VERSION = '2.0.1';
+export const APP_VERSION_CODE = 3;
 export const SCHEMA_VERSION = 2;
 
 export const DEFAULT_CATEGORIES: BookCategory[] = [

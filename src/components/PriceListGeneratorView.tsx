@@ -1,5 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Download, Plus, Printer, RotateCcw, SlidersHorizontal, Trash2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  Plus,
+  Printer,
+  RotateCcw,
+  SlidersHorizontal,
+  Trash2,
+} from 'lucide-react';
 import {
   AppSettings,
   BookCategory,
@@ -17,13 +26,14 @@ import {
   formatBDT,
   formatClassLabel,
   formatNumberOrBlank,
+  fromBnDigits,
   generateId,
   getTodayISO,
   resolveCustomItemFinalPrice,
   resolveFinalPrice,
   toBnDigits,
 } from '../lib/pricing';
-import { downloadPrintableHtml } from '../lib/export';
+import { downloadPrintableHtml, printDocument } from '../lib/export';
 
 interface PriceListGeneratorViewProps {
   categories: BookCategory[];
@@ -33,6 +43,7 @@ interface PriceListGeneratorViewProps {
   settings: AppSettings;
   config: PriceListConfig;
   onSaveConfig: (config: PriceListConfig) => void;
+  onNotify?: (text: string, type?: 'ok' | 'error') => void;
 }
 
 const PRESETS: Array<{ id: PriceListPreset; label: string; titleBn: string }> = [
@@ -59,6 +70,7 @@ export const PriceListGeneratorView: React.FC<PriceListGeneratorViewProps> = ({
   settings,
   config: initialConfig,
   onSaveConfig,
+  onNotify,
 }) => {
   const [config, setConfig] = useState<PriceListConfig>(initialConfig);
   const [showControlsMobile, setShowControlsMobile] = useState(true);
@@ -66,6 +78,11 @@ export const PriceListGeneratorView: React.FC<PriceListGeneratorViewProps> = ({
   const [newRowLabel, setNewRowLabel] = useState('');
   const [newRowDetail, setNewRowDetail] = useState('');
   const [newRowPrice, setNewRowPrice] = useState('');
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [actionStatus, setActionStatus] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
   const previewRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -125,9 +142,9 @@ export const PriceListGeneratorView: React.FC<PriceListGeneratorViewProps> = ({
     const key = buildPriceKey(categoryId, publisherId, className, bookType);
     const override = config.manualOverrides[key];
     if (override !== undefined && override.trim() !== '') {
-      const n = Number(override);
+      const n = Number(fromBnDigits(override).replace(/,/g, '').trim());
       return {
-        priceText: Number.isFinite(n) ? formatBDT(n, sym) : toBnDigits(override),
+        priceText: Number.isFinite(n) && override.trim() !== '' ? formatBDT(n, sym) : toBnDigits(override),
         isAvailable: true,
         key,
       };
@@ -198,20 +215,71 @@ export const PriceListGeneratorView: React.FC<PriceListGeneratorViewProps> = ({
     publishers.find((p) => p.forSchool) ||
     publishers[0];
 
-  const handleDownloadHtml = () => {
-    if (!previewRef.current) return;
+  const notify = (text: string, type: 'success' | 'error') => {
+    setActionStatus({ type, text });
+    onNotify?.(text, type === 'error' ? 'error' : 'ok');
+  };
+
+  const getCleanPreviewHtml = (): string => {
+    if (!previewRef.current) return '';
     const clone = previewRef.current.cloneNode(true) as HTMLElement;
     clone.querySelectorAll('.no-print').forEach((el) => el.remove());
-    clone.querySelectorAll('.hidden').forEach((el) => {
+    clone.querySelectorAll('.print\\:inline').forEach((el) => {
       el.classList.remove('hidden');
       (el as HTMLElement).style.display = 'inline';
     });
-    downloadPrintableHtml(
-      config.titleBn || 'মূল্য তালিকা',
-      clone.innerHTML,
-      pageSizeCss,
-      `boikhata-price-list-${getTodayISO()}.html`
-    );
+    return clone.innerHTML;
+  };
+
+  const handlePrintPdf = async () => {
+    const innerHtml = getCleanPreviewHtml();
+    if (!innerHtml) return;
+    setBusyAction('print');
+    try {
+      const res = await printDocument({
+        title: config.titleBn || 'মূল্য তালিকা',
+        innerHtml,
+        pageCss: pageSizeCss,
+        paperSize: config.paperSize,
+        orientation: config.orientation,
+        fontSizePx: fontPx,
+        jobName: `boikhata-price-list-${getTodayISO()}`,
+      });
+      if (res.ok) {
+        notify(
+          res.native
+            ? 'প্রিন্ট সার্ভিস খোলা হয়েছে। প্রিন্ট অথবা "Save as PDF" নির্বাচন করুন।'
+            : 'প্রিন্ট / PDF ডায়ালগ খোলা হয়েছে।',
+          'success'
+        );
+      } else {
+        notify(res.error || 'প্রিন্ট বা PDF চালু করা যায়নি।', 'error');
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDownloadHtml = async () => {
+    const innerHtml = getCleanPreviewHtml();
+    if (!innerHtml) return;
+    setBusyAction('html');
+    try {
+      const res = await downloadPrintableHtml(
+        config.titleBn || 'মূল্য তালিকা',
+        innerHtml,
+        pageSizeCss,
+        `boikhata-price-list-${getTodayISO()}.html`,
+        fontPx
+      );
+      if (res.ok) {
+        notify(`মূল্য তালিকা সংরক্ষিত হয়েছে: ${res.location || res.filename}`, 'success');
+      } else {
+        notify(res.error || 'মূল্য তালিকা সংরক্ষণ করা যায়নি।', 'error');
+      }
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const displayShopName = config.shopName || settings.shopNameBn || settings.shopName || '';
@@ -242,22 +310,42 @@ export const PriceListGeneratorView: React.FC<PriceListGeneratorViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={handleDownloadHtml}
-            className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50"
+            disabled={busyAction !== null}
+            onClick={() => void handleDownloadHtml()}
+            className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-60"
           >
             <Download className="h-4 w-4" />
-            ডাউনলোড
+            {busyAction === 'html' ? 'সংরক্ষণ হচ্ছে...' : 'ডাউনলোড'}
           </button>
           <button
             type="button"
-            onClick={() => window.print()}
-            className="min-h-[42px] inline-flex items-center gap-1.5 px-4 text-sm font-medium text-white bg-emerald-900 rounded-lg hover:bg-emerald-950"
+            disabled={busyAction !== null}
+            onClick={() => void handlePrintPdf()}
+            className="min-h-[42px] inline-flex items-center gap-1.5 px-4 text-sm font-medium text-white bg-emerald-900 rounded-lg hover:bg-emerald-950 disabled:opacity-60"
           >
             <Printer className="h-4 w-4" />
-            প্রিন্ট / PDF
+            {busyAction === 'print' ? 'প্রস্তুত হচ্ছে...' : 'প্রিন্ট / PDF'}
           </button>
         </div>
       </div>
+
+      {actionStatus && (
+        <div
+          role={actionStatus.type === 'error' ? 'alert' : 'status'}
+          className={`flex items-start gap-2 rounded-xl px-4 py-2.5 text-xs sm:text-sm border no-print ${
+            actionStatus.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+              : 'bg-red-50 border-red-200 text-red-900'
+          }`}
+        >
+          {actionStatus.type === 'success' ? (
+            <CheckCircle2 className="h-4 w-4 text-emerald-800 shrink-0 mt-0.5" />
+          ) : (
+            <AlertTriangle className="h-4 w-4 text-red-700 shrink-0 mt-0.5" />
+          )}
+          <span className="break-words">{actionStatus.text}</span>
+        </div>
+      )}
 
       {/* 5 Quick Preset Selectors */}
       <div className="flex flex-wrap gap-2 no-print">
@@ -526,16 +614,18 @@ export const PriceListGeneratorView: React.FC<PriceListGeneratorViewProps> = ({
             {config.orientation === Orientation.Portrait ? 'পোর্ট্রেট' : 'ল্যান্ডস্কেপ'}) · শুধু চূড়ান্ত মূল্য
           </div>
 
-          <div
-            ref={previewRef}
-            className="print-document w-full bg-white border border-slate-300 shadow-sm rounded-md text-slate-900 overflow-hidden"
-            style={{
-              maxWidth: `${widthPx}px`,
-              padding: 'clamp(16px, 4vw, 30px)',
-              fontSize: `${fontPx}px`,
-              lineHeight: 1.5,
-            }}
-          >
+          <div className="w-full max-w-full overflow-x-auto pb-2 print:overflow-visible print:pb-0">
+            <div
+              ref={previewRef}
+              className="print-document mx-auto bg-white border border-slate-300 shadow-sm rounded-md text-slate-900 overflow-hidden"
+              style={{
+                width: '100%',
+                maxWidth: `${widthPx}px`,
+                padding: 'clamp(14px, 4vw, 30px)',
+                fontSize: `${fontPx}px`,
+                lineHeight: 1.5,
+              }}
+            >
             <header
               style={{
                 textAlign: 'center',
@@ -917,8 +1007,9 @@ export const PriceListGeneratorView: React.FC<PriceListGeneratorViewProps> = ({
                             <div className="inline-flex items-center gap-2 justify-end">
                               <span>
                                 {cr.price
-                                  ? Number.isFinite(Number(cr.price))
-                                    ? formatBDT(Number(cr.price), sym)
+                                  ? Number.isFinite(Number(fromBnDigits(cr.price).replace(/,/g, '').trim())) &&
+                                    cr.price.trim() !== ''
+                                    ? formatBDT(Number(fromBnDigits(cr.price).replace(/,/g, '').trim()), sym)
                                     : toBnDigits(cr.price)
                                   : ''}
                               </span>
@@ -954,6 +1045,7 @@ export const PriceListGeneratorView: React.FC<PriceListGeneratorViewProps> = ({
                 {config.footerNote}
               </footer>
             )}
+            </div>
           </div>
         </div>
       </div>

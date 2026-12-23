@@ -111,13 +111,15 @@ export default function App() {
   }, []);
 
   const markDataModified = useCallback(async () => {
-    setSettings((prev) => {
-      if (prev.dataModifiedAfterBackup) return prev;
-      const next = { ...prev, dataModifiedAfterBackup: true };
-      void saveSettings(next).catch(() => {});
-      return next;
-    });
-  }, []);
+    if (settings.dataModifiedAfterBackup) return;
+    const next = { ...settings, dataModifiedAfterBackup: true };
+    setSettings(next);
+    try {
+      await saveSettings(next);
+    } catch {
+      // Ignore non-fatal metadata flag write errors
+    }
+  }, [settings]);
 
   const needsBackupHint = useMemo(() => {
     if (sales.length === 0 && priceEntries.length === 0 && customPriceItems.length === 0) {
@@ -435,6 +437,7 @@ export default function App() {
           settings={settings}
           reportPrefs={reportPreferences}
           onSaveReportPrefs={(prefs) => void handleSaveReportPrefs(prefs)}
+          onNotify={showToast}
         />
       )}
 
@@ -447,6 +450,7 @@ export default function App() {
           settings={settings}
           config={priceListConfig}
           onSaveConfig={(cfg) => void handleSavePriceListConfig(cfg)}
+          onNotify={showToast}
         />
       )}
 
@@ -500,7 +504,7 @@ export default function App() {
       {toast && (
         <div
           role="status"
-          className={`fixed bottom-20 lg:bottom-6 right-4 left-4 sm:left-auto z-50 px-4 py-2.5 rounded-xl text-sm font-medium shadow-lg border no-print ${
+          className={`fixed bottom-[calc(76px+env(safe-area-inset-bottom,0px))] lg:bottom-6 right-4 left-4 sm:left-auto z-50 px-4 py-2.5 rounded-xl text-sm font-medium shadow-lg border no-print break-words ${
             toast.type === 'error'
               ? 'bg-red-900 text-white border-red-800'
               : 'bg-slate-900 text-white border-slate-800'

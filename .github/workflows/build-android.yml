@@ -121,8 +121,8 @@ jobs:
             NOTES="বইখাতা v${VER} — অফলাইন অ্যান্ড্রয়েড অ্যাপ আপডেট।"
           fi
 
-          # Always monotonically increasing and >= 2 (matches initial APP_VERSION_CODE)
-          CODE=$((RUN_NUMBER + 2))
+          # Always monotonically increasing and >= 4 (strictly above previous installs)
+          CODE=$((RUN_NUMBER + 3))
 
           {
             echo "version=$VER"

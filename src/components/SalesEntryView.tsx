@@ -16,8 +16,10 @@ import {
   formatBDT,
   formatClassLabel,
   formatQtyBn,
+  fromBnDigits,
   generateId,
   getTodayISO,
+  parseOptionalNumber,
   resolveCustomItemFinalPrice,
   resolveFinalPrice,
   roundMoney,
@@ -33,6 +35,7 @@ interface DraftLine {
   bookType: BookType;
   bookName: string;
   quantity: number;
+  quantityRaw: string;
   unitPriceRaw: string;
 }
 
@@ -103,6 +106,7 @@ export const SalesEntryView: React.FC<SalesEntryViewProps> = ({
       bookType: bType,
       bookName: '',
       quantity: 1,
+      quantityRaw: '1',
       unitPriceRaw: autoPrice !== null ? String(autoPrice) : '',
     };
   };
@@ -132,6 +136,7 @@ export const SalesEntryView: React.FC<SalesEntryViewProps> = ({
           bookType: it.bookType,
           bookName: it.bookName,
           quantity: it.quantity,
+          quantityRaw: String(it.quantity),
           unitPriceRaw: String(it.unitPrice),
         }))
       );
@@ -149,6 +154,7 @@ export const SalesEntryView: React.FC<SalesEntryViewProps> = ({
           bookType: it.bookType,
           bookName: it.bookName,
           quantity: 1,
+          quantityRaw: '1',
           unitPriceRaw: String(it.unitPrice),
         }))
       );
@@ -210,6 +216,7 @@ export const SalesEntryView: React.FC<SalesEntryViewProps> = ({
       bookType: BookType.CoverPaper,
       bookName: `${item.name} (${item.unitLabel})`,
       quantity: 1,
+      quantityRaw: '1',
       unitPriceRaw: p !== null ? String(p) : '',
     };
     setLines((prev) => {
@@ -240,6 +247,7 @@ export const SalesEntryView: React.FC<SalesEntryViewProps> = ({
         bookType: BookType.Guide,
         bookName: `${formatClassLabel(setClass)} গাইড সেট (${pub.nameBn || pub.name})`,
         quantity: 1,
+        quantityRaw: '1',
         unitPriceRaw: gp !== null ? String(gp) : '',
       });
     }
@@ -253,6 +261,7 @@ export const SalesEntryView: React.FC<SalesEntryViewProps> = ({
         bookType: BookType.GrammarByakaranSet,
         bookName: `${formatClassLabel(setClass)} গ্রামার ও ব্যাকরণ সেট (${pub.nameBn || pub.name})`,
         quantity: 1,
+        quantityRaw: '1',
         unitPriceRaw: sp !== null ? String(sp) : '',
       });
     }
@@ -275,8 +284,8 @@ export const SalesEntryView: React.FC<SalesEntryViewProps> = ({
     let totalQuantity = 0;
     let totalAmount = 0;
     for (const l of lines) {
-      const qty = Math.max(0, Number(l.quantity) || 0);
-      const price = Math.max(0, Number(l.unitPriceRaw) || 0);
+      const qty = Math.max(0, parseOptionalNumber(l.quantityRaw) ?? 0);
+      const price = Math.max(0, parseOptionalNumber(l.unitPriceRaw) ?? 0);
       totalQuantity += qty;
       totalAmount += roundMoney(qty * price);
     }
@@ -292,13 +301,14 @@ export const SalesEntryView: React.FC<SalesEntryViewProps> = ({
 
     const builtItems: SaleItem[] = [];
     for (const line of lines) {
-      const qty = Number(line.quantity);
-      const unitPrice = Number(line.unitPriceRaw);
+      const parsedQty = parseOptionalNumber(line.quantityRaw);
+      const qty = parsedQty !== null ? Math.floor(parsedQty) : NaN;
+      const unitPrice = parseOptionalNumber(line.unitPriceRaw);
       if (!Number.isFinite(qty) || qty <= 0) {
         setFormError('প্রতিটি বইয়ের পরিমাণ কমপক্ষে ১ হতে হবে।');
         return;
       }
-      if (line.unitPriceRaw.trim() === '' || !Number.isFinite(unitPrice) || unitPrice < 0) {
+      if (unitPrice === null || !Number.isFinite(unitPrice) || unitPrice < 0) {
         setFormError('প্রতিটি বইয়ের সঠিক বিক্রয় মূল্য লিখুন।');
         return;
       }
@@ -491,7 +501,8 @@ export const SalesEntryView: React.FC<SalesEntryViewProps> = ({
           const cat = categories.find((c) => c.id === line.categoryId);
           const classOptions = cat?.classes || ['সাধারণ'];
           const lineTotal = roundMoney(
-            Math.max(0, Number(line.quantity) || 0) * Math.max(0, Number(line.unitPriceRaw) || 0)
+            Math.max(0, parseOptionalNumber(line.quantityRaw) ?? 0) *
+              Math.max(0, parseOptionalNumber(line.unitPriceRaw) ?? 0)
           );
 
           return (
@@ -589,32 +600,38 @@ export const SalesEntryView: React.FC<SalesEntryViewProps> = ({
                   <div className="flex items-center border border-slate-200 rounded-lg bg-white overflow-hidden h-11">
                     <button
                       type="button"
-                      onClick={() =>
-                        updateLine(line.id, {
-                          quantity: Math.max(1, (Number(line.quantity) || 1) - 1),
-                        })
-                      }
+                      onClick={() => {
+                        const nextQty = Math.max(
+                          1,
+                          Math.floor(parseOptionalNumber(line.quantityRaw) ?? 1) - 1
+                        );
+                        updateLine(line.id, { quantity: nextQty, quantityRaw: String(nextQty) });
+                      }}
                       className="h-full w-10 flex items-center justify-center text-slate-600 hover:bg-slate-100 shrink-0"
                       aria-label="পরিমাণ কমান"
                     >
                       <Minus className="h-4 w-4" />
                     </button>
                     <input
-                      type="number"
+                      type="text"
                       inputMode="numeric"
-                      min="1"
-                      step="1"
-                      value={line.quantity}
-                      onChange={(e) =>
-                        updateLine(line.id, { quantity: Math.max(1, Number(e.target.value) || 1) })
-                      }
+                      value={line.quantityRaw}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        const cleaned = fromBnDigits(raw).replace(/[^\d]/g, '');
+                        const parsed = cleaned ? Number(cleaned) : 0;
+                        updateLine(line.id, { quantity: parsed, quantityRaw: raw });
+                      }}
+                      aria-label="পরিমাণ"
                       className="w-full min-w-0 h-full text-center text-sm font-semibold tabular-nums focus:outline-none"
                     />
                     <button
                       type="button"
-                      onClick={() =>
-                        updateLine(line.id, { quantity: (Number(line.quantity) || 0) + 1 })
-                      }
+                      onClick={() => {
+                        const nextQty =
+                          Math.floor(parseOptionalNumber(line.quantityRaw) ?? 0) + 1;
+                        updateLine(line.id, { quantity: nextQty, quantityRaw: String(nextQty) });
+                      }}
                       className="h-full w-10 flex items-center justify-center text-slate-600 hover:bg-slate-100 shrink-0"
                       aria-label="পরিমাণ বাড়ান"
                     >
@@ -628,10 +645,8 @@ export const SalesEntryView: React.FC<SalesEntryViewProps> = ({
                     একক মূল্য ({currencySymbol})
                   </label>
                   <input
-                    type="number"
+                    type="text"
                     inputMode="decimal"
-                    min="0"
-                    step="any"
                     value={line.unitPriceRaw}
                     onChange={(e) => updateLine(line.id, { unitPriceRaw: e.target.value })}
                     placeholder="দাম লিখুন"
