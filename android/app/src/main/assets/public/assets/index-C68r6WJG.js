@@ -12009,6 +12009,9 @@ var ReportType = /* @__PURE__ */ function(ReportType) {
 var APP_NAME = "বইখাতা";
 var APP_ID = "com.boikhata.ledger";
 var APP_VERSION = "2.0.1";
+var GITHUB_REPO_SLUG = "ashikurrahmanonik/Boi-Khata-apk";
+var GITHUB_RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO_SLUG}/releases/latest`;
+var DEFAULT_UPDATE_MANIFEST_URL = `https://github.com/${GITHUB_REPO_SLUG}/releases/latest/download/version-manifest.json`;
 var DEFAULT_CATEGORIES = [
 	{
 		id: "school",
@@ -12109,8 +12112,8 @@ var DEFAULT_SETTINGS = {
 	currencySymbol: "৳",
 	lastBackupAt: null,
 	dataModifiedAfterBackup: false,
-	updateManifestUrl: "",
-	githubRepoSlug: ""
+	updateManifestUrl: DEFAULT_UPDATE_MANIFEST_URL,
+	githubRepoSlug: GITHUB_REPO_SLUG
 };
 var DEFAULT_REPORT_PREFERENCES = {
 	id: "report-prefs",
@@ -12468,6 +12471,16 @@ function compareVersions(a, b) {
 	return 0;
 }
 // src/lib/db.ts
+function normalizeManifestUrl(url) {
+	const trimmed = (url || "").trim();
+	if (!trimmed || /USERNAME\/REPO/i.test(trimmed)) return DEFAULT_UPDATE_MANIFEST_URL;
+	return trimmed;
+}
+function normalizeRepoSlug(slug) {
+	const trimmed = (slug || "").trim();
+	if (!trimmed || /USERNAME\/REPO/i.test(trimmed)) return GITHUB_REPO_SLUG;
+	return trimmed;
+}
 var DB_NAME = "BoiKhataDB";
 var DB_VERSION = 2;
 var STORES = {
@@ -12706,11 +12719,19 @@ async function loadAllData() {
 	if (!settings) {
 		settings = { ...DEFAULT_SETTINGS };
 		await putOneInStore(db, STORES.meta, settings);
-	} else settings = {
-		...DEFAULT_SETTINGS,
-		...settings,
-		id: "app-settings"
-	};
+	} else {
+		const normalizedUrl = normalizeManifestUrl(settings.updateManifestUrl);
+		const normalizedSlug = normalizeRepoSlug(settings.githubRepoSlug);
+		const needsSettingsSave = normalizedUrl !== settings.updateManifestUrl || normalizedSlug !== settings.githubRepoSlug;
+		settings = {
+			...DEFAULT_SETTINGS,
+			...settings,
+			id: "app-settings",
+			updateManifestUrl: normalizedUrl,
+			githubRepoSlug: normalizedSlug
+		};
+		if (needsSettingsSave) await putOneInStore(db, STORES.meta, settings);
+	}
 	if (!reportPreferences) {
 		reportPreferences = { ...DEFAULT_REPORT_PREFERENCES };
 		await putOneInStore(db, STORES.meta, reportPreferences);
@@ -12802,6 +12823,8 @@ async function replaceAllDataFromBackup(payload) {
 		...DEFAULT_SETTINGS,
 		...payload.data.settings,
 		id: "app-settings",
+		updateManifestUrl: normalizeManifestUrl(payload.data.settings?.updateManifestUrl),
+		githubRepoSlug: normalizeRepoSlug(payload.data.settings?.githubRepoSlug),
 		dataModifiedAfterBackup: false
 	};
 	const nextReportPrefs = {
@@ -12928,7 +12951,8 @@ async function mergeDataFromBackup(current, payload) {
 		shopNameBn: current.settings.shopNameBn || payload.data.settings?.shopNameBn || "",
 		contactInfo: current.settings.contactInfo || payload.data.settings?.contactInfo || "",
 		address: current.settings.address || payload.data.settings?.address || "",
-		updateManifestUrl: current.settings.updateManifestUrl || payload.data.settings?.updateManifestUrl || "",
+		updateManifestUrl: normalizeManifestUrl(current.settings.updateManifestUrl || payload.data.settings?.updateManifestUrl),
+		githubRepoSlug: normalizeRepoSlug(current.settings.githubRepoSlug || payload.data.settings?.githubRepoSlug),
 		dataModifiedAfterBackup: true
 	};
 	const db = await openDatabase();
@@ -16617,6 +16641,21 @@ async function nativeSaveFile(options) {
 async function nativeShareFile(options) {
 	return BoiKhataNative.shareFile(options);
 }
+async function nativeGetAppInfo() {
+	return BoiKhataNative.getAppInfo();
+}
+async function nativeFetchText(url) {
+	return (await BoiKhataNative.fetchTextUrl({ url })).body;
+}
+async function nativeDownloadAndInstallApk(options) {
+	return BoiKhataNative.downloadAndInstallApk(options);
+}
+async function nativeInstallDownloadedApk(filename) {
+	return BoiKhataNative.installDownloadedApk({ filename });
+}
+async function addApkDownloadProgressListener(callback) {
+	return BoiKhataNative.addListener("apkDownloadProgress", callback);
+}
 // src/lib/export.ts
 function buildBackupPayload(state) {
 	return {
@@ -16789,17 +16828,38 @@ function validateAndPreviewBackup(rawJson, existingSales) {
 		}
 	};
 }
+var ALLOWED_UPDATE_HOSTS = /* @__PURE__ */ new Set([
+	"github.com",
+	"objects.githubusercontent.com",
+	"release-assets.githubusercontent.com",
+	"raw.githubusercontent.com"
+]);
+function isAllowedGitHubHttpsUrl(rawUrl) {
+	try {
+		const parsed = new URL(rawUrl.trim());
+		return parsed.protocol === "https:" && ALLOWED_UPDATE_HOSTS.has(parsed.hostname.toLowerCase());
+	} catch {
+		return false;
+	}
+}
 function validateUpdateManifest(raw) {
 	if (!isObject(raw)) return null;
 	if (typeof raw.version !== "string" || !raw.version.trim()) return null;
-	if (typeof raw.apkUrl !== "string" || !/^https?:\/\//i.test(raw.apkUrl)) return null;
+	if (typeof raw.apkUrl !== "string") return null;
+	const apkUrl = raw.apkUrl.trim();
+	if (!isAllowedGitHubHttpsUrl(apkUrl)) return null;
+	const parsedCode = Number(raw.versionCode);
+	const parsedSize = Number(raw.apkSizeBytes);
+	const sha256 = typeof raw.sha256 === "string" && /^[a-fA-F0-9]{64}$/.test(raw.sha256.trim()) ? raw.sha256.trim().toLowerCase() : void 0;
 	return {
-		version: raw.version.trim(),
-		versionCode: Number(raw.versionCode) || 0,
+		version: raw.version.trim().replace(/^v/i, ""),
+		versionCode: Number.isFinite(parsedCode) && parsedCode > 0 ? Math.floor(parsedCode) : 0,
 		releaseNotes: typeof raw.releaseNotes === "string" ? raw.releaseNotes : "",
-		apkUrl: raw.apkUrl.trim(),
-		minSupportedVersion: typeof raw.minSupportedVersion === "string" ? raw.minSupportedVersion : "1.0.0",
-		publishedAt: typeof raw.publishedAt === "string" ? raw.publishedAt : void 0
+		apkUrl,
+		minSupportedVersion: typeof raw.minSupportedVersion === "string" && raw.minSupportedVersion.trim() ? raw.minSupportedVersion.trim() : "1.0.0",
+		publishedAt: typeof raw.publishedAt === "string" ? raw.publishedAt : void 0,
+		apkSizeBytes: Number.isFinite(parsedSize) && parsedSize > 0 ? Math.floor(parsedSize) : void 0,
+		sha256
 	};
 }
 function csvEscape(value) {
@@ -19193,8 +19253,46 @@ var BackupSettingsView = ({ sales, priceEntries, customPriceItems, categories, p
 	import_react.useEffect(() => {
 		setFormSettings(settings);
 	}, [settings]);
+	const [installedApp, setInstalledApp] = import_react.useState({
+		version: APP_VERSION,
+		versionCode: 3
+	});
+	const [editingManifestUrl, setEditingManifestUrl] = import_react.useState(false);
 	const [checkingUpdate, setCheckingUpdate] = import_react.useState(false);
+	const [downloadingUpdate, setDownloadingUpdate] = import_react.useState(false);
+	const [downloadProgress, setDownloadProgress] = import_react.useState(null);
+	const [cachedApkFilename, setCachedApkFilename] = import_react.useState(null);
+	const [needsInstallPermission, setNeedsInstallPermission] = import_react.useState(false);
+	const [backupWarningManifest, setBackupWarningManifest] = import_react.useState(null);
 	const [updateStatus, setUpdateStatus] = import_react.useState(null);
+	import_react.useEffect(() => {
+		if (!isNativeAndroid()) return;
+		let active = true;
+		nativeGetAppInfo().then((info) => {
+			if (!active) return;
+			setInstalledApp({
+				version: info.versionName || "2.0.1",
+				versionCode: Number(info.versionCode) || 3
+			});
+		}).catch(() => {});
+		return () => {
+			active = false;
+		};
+	}, []);
+	import_react.useEffect(() => {
+		if (!isNativeAndroid()) return;
+		let handlePromise = null;
+		try {
+			handlePromise = addApkDownloadProgressListener((progress) => {
+				setDownloadProgress(progress);
+			});
+		} catch {
+			handlePromise = null;
+		}
+		return () => {
+			if (handlePromise) handlePromise.then((h) => h.remove()).catch(() => void 0);
+		};
+	}, []);
 	const createPayload = () => buildBackupPayload({
 		sales,
 		priceEntries,
@@ -19297,12 +19395,23 @@ var BackupSettingsView = ({ sales, priceEntries, customPriceItems, categories, p
 			setBusy(false);
 		}
 	};
+	const activeManifestUrl = (formSettings.updateManifestUrl || "").trim() || "https://github.com/ashikurrahmanonik/Boi-Khata-apk/releases/latest/download/version-manifest.json";
+	const isManifestNewer = (manifest) => {
+		const cmp = compareVersions(manifest.version, installedApp.version);
+		if (cmp > 0) return true;
+		if (cmp === 0 && manifest.versionCode > installedApp.versionCode) return true;
+		return false;
+	};
+	const formatBytesMb = (bytes) => {
+		if (!bytes || bytes <= 0) return "";
+		return `${toBnDigits((bytes / 1048576).toFixed(1))} MB`;
+	};
 	const handleCheckUpdate = async () => {
-		const url = (formSettings.updateManifestUrl || "").trim();
-		if (!url) {
+		const url = activeManifestUrl;
+		if (!isAllowedGitHubHttpsUrl(url)) {
 			setUpdateStatus({
 				kind: "error",
-				message: "প্রথমে GitHub Releases-এর version-manifest.json লিংক নিচে লিখে সেটিংস সংরক্ষণ করুন।"
+				message: "নিরাপত্তার কারণে শুধুমাত্র GitHub HTTPS ম্যানিফেস্ট URL ব্যবহার করা যাবে।"
 			});
 			return;
 		}
@@ -19315,33 +19424,108 @@ var BackupSettingsView = ({ sales, priceEntries, customPriceItems, categories, p
 		}
 		setCheckingUpdate(true);
 		setUpdateStatus(null);
+		setNeedsInstallPermission(false);
 		try {
-			const res = await fetch(url, { cache: "no-store" });
-			if (!res.ok) throw new Error(`সার্ভার থেকে উত্তর পাওয়া যায়নি (কোড ${res.status})।`);
-			const manifest = validateUpdateManifest(await res.json());
-			if (!manifest) throw new Error("version-manifest.json ফাইলের ফরম্যাট সঠিক নয়।");
-			if (compareVersions(manifest.version, "2.0.1") > 0) setUpdateStatus({
+			let rawText;
+			if (isNativeAndroid()) rawText = await nativeFetchText(url);
+			else {
+				const res = await fetch(url, { cache: "no-store" });
+				if (!res.ok) {
+					if (res.status === 404) throw new Error("GitHub Releases-এ এখনো কোনো version-manifest.json পাওয়া যায়নি। নতুন Release প্রকাশের পর আবার চেষ্টা করুন।");
+					throw new Error(`সার্ভার থেকে উত্তর পাওয়া যায়নি (কোড ${res.status})।`);
+				}
+				rawText = await res.text();
+			}
+			const manifest = validateUpdateManifest(JSON.parse(rawText));
+			if (!manifest) throw new Error("version-manifest.json ফাইলের ফরম্যাট সঠিক নয় অথবা APK লিংক অনুমোদিত নয়।");
+			if (isManifestNewer(manifest)) setUpdateStatus({
 				kind: "available",
 				manifest
 			});
 			else setUpdateStatus({ kind: "up-to-date" });
 		} catch (err) {
+			const rawMsg = err instanceof Error ? err.message : "";
+			const isCorsLike = /failed to fetch|networkerror|load failed/i.test(rawMsg);
 			setUpdateStatus({
 				kind: "error",
-				message: err instanceof Error ? `আপডেট চেক করা যায়নি: ${err.message}` : "ইন্টারনেট বা ম্যানিফেস্ট URL পরীক্ষা করুন।"
+				message: isCorsLike ? "ওয়েব ব্রাউজারে GitHub Releases-এর CORS সীমাবদ্ধতার কারণে সরাসরি চেক করা যায়নি। Android অ্যাপ (APK) থেকে চেক করুন অথবা নিচের Releases লিংকটি খুলুন।" : rawMsg ? `আপডেট চেক করা যায়নি: ${rawMsg}` : "ইন্টারনেট সংযোগ বা GitHub Releases অবস্থা পরীক্ষা করুন।"
 			});
 		} finally {
 			setCheckingUpdate(false);
 		}
 	};
+	const handleStartApkDownloadAndInstall = async (manifest) => {
+		setBackupWarningManifest(null);
+		if (!isAllowedGitHubHttpsUrl(manifest.apkUrl)) {
+			setUpdateStatus({
+				kind: "error",
+				message: "APK ডাউনলোড লিংকটি অনুমোদিত GitHub HTTPS ঠিকানা নয়।"
+			});
+			return;
+		}
+		if (!isNativeAndroid()) {
+			setUpdateStatus({
+				kind: "error",
+				message: "স্বয়ংক্রিয় APK ইনস্টল শুধুমাত্র Android অ্যাপে কাজ করে। ওয়েব থেকে নিচের ব্রাউজার ডাউনলোড লিংক ব্যবহার করুন।"
+			});
+			return;
+		}
+		setDownloadingUpdate(true);
+		setDownloadProgress({
+			percent: 0,
+			receivedBytes: 0,
+			totalBytes: manifest.apkSizeBytes || 0
+		});
+		setNeedsInstallPermission(false);
+		try {
+			const res = await nativeDownloadAndInstallApk({
+				apkUrl: manifest.apkUrl,
+				version: `${manifest.version}-${manifest.versionCode || 0}`,
+				expectedSha256: manifest.sha256
+			});
+			setCachedApkFilename(res.filename);
+			setNeedsInstallPermission(res.needsInstallPermission);
+			setUpdateStatus({
+				kind: "installer-ready",
+				filename: res.filename,
+				needsPermission: res.needsInstallPermission
+			});
+		} catch (err) {
+			setUpdateStatus({
+				kind: "error",
+				message: err instanceof Error ? err.message : "APK ডাউনলোড বা Android ইনস্টলার চালু করা যায়নি।"
+			});
+		} finally {
+			setDownloadingUpdate(false);
+		}
+	};
+	const handleReopenInstaller = async () => {
+		if (!cachedApkFilename || !isNativeAndroid()) return;
+		try {
+			const res = await nativeInstallDownloadedApk(cachedApkFilename);
+			setNeedsInstallPermission(res.needsInstallPermission);
+			setUpdateStatus({
+				kind: "installer-ready",
+				filename: res.filename,
+				needsPermission: res.needsInstallPermission
+			});
+		} catch (err) {
+			setUpdateStatus({
+				kind: "error",
+				message: err instanceof Error ? err.message : "Android Package Installer খোলা যায়নি।"
+			});
+		}
+	};
 	const handleSaveShopSettings = (e) => {
 		e.preventDefault();
+		const nextManifest = formSettings.updateManifestUrl.trim() || "https://github.com/ashikurrahmanonik/Boi-Khata-apk/releases/latest/download/version-manifest.json";
 		onSaveSettings({
 			...formSettings,
 			currencySymbol: formSettings.currencySymbol.trim() || "৳",
-			updateManifestUrl: formSettings.updateManifestUrl.trim(),
-			githubRepoSlug: formSettings.githubRepoSlug.trim()
+			updateManifestUrl: nextManifest,
+			githubRepoSlug: formSettings.githubRepoSlug.trim() || "ashikurrahmanonik/Boi-Khata-apk"
 		});
+		setEditingManifestUrl(false);
 		setStatusMessage({
 			type: "success",
 			text: "সেটিংস সফলভাবে সংরক্ষণ করা হয়েছে।"
@@ -19568,67 +19752,170 @@ var BackupSettingsView = ({ sales, priceEntries, customPriceItems, categories, p
 					/* @__PURE__ */ import_jsx_runtime.jsx("div", {
 						className: "flex items-start justify-between gap-3",
 						children: /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
-							className: "flex items-start gap-2.5",
-							children: [/* @__PURE__ */ import_jsx_runtime.jsx(Smartphone, { className: "h-5 w-5 text-emerald-900 shrink-0 mt-0.5" }), /* @__PURE__ */ import_jsx_runtime.jsxs("div", { children: [/* @__PURE__ */ import_jsx_runtime.jsx("h2", {
-								className: "text-base font-semibold text-slate-900",
-								children: "Android অ্যাপ আপডেট (GitHub Releases)"
-							}), /* @__PURE__ */ import_jsx_runtime.jsxs("p", {
-								className: "text-xs text-slate-500 mt-0.5",
-								children: [
-									"বর্তমান ভার্সন: ",
-									/* @__PURE__ */ import_jsx_runtime.jsxs("strong", { children: ["v", APP_VERSION] }),
-									" · প্যাকেজ আইডি:",
-									" ",
-									/* @__PURE__ */ import_jsx_runtime.jsx("span", {
-										className: "font-mono text-[11px]",
-										children: APP_ID
-									})
-								]
-							})] })]
+							className: "flex items-start gap-2.5 min-w-0",
+							children: [/* @__PURE__ */ import_jsx_runtime.jsx(Smartphone, { className: "h-5 w-5 text-emerald-900 shrink-0 mt-0.5" }), /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+								className: "min-w-0",
+								children: [/* @__PURE__ */ import_jsx_runtime.jsx("h2", {
+									className: "text-base font-semibold text-slate-900",
+									children: "Android অ্যাপ আপডেট (GitHub Releases)"
+								}), /* @__PURE__ */ import_jsx_runtime.jsxs("p", {
+									className: "text-xs text-slate-500 mt-0.5 break-words",
+									children: [
+										"বর্তমান ভার্সন: ",
+										/* @__PURE__ */ import_jsx_runtime.jsxs("strong", { children: ["v", installedApp.version] }),
+										" (Build",
+										" ",
+										toBnDigits(installedApp.versionCode),
+										") · প্যাকেজ আইডি:",
+										" ",
+										/* @__PURE__ */ import_jsx_runtime.jsx("span", {
+											className: "font-mono text-[11px]",
+											children: APP_ID
+										})
+									]
+								})]
+							})]
 						})
 					}),
 					/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
-						className: "space-y-2",
-						children: [
-							/* @__PURE__ */ import_jsx_runtime.jsx("label", {
-								className: "block text-xs font-medium text-slate-700",
-								children: "আপডেট ম্যানিফেস্ট URL (version-manifest.json)"
-							}),
-							/* @__PURE__ */ import_jsx_runtime.jsx("input", {
+						className: "space-y-2.5 rounded-lg bg-slate-50 border border-slate-200/80 p-3",
+						children: [/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+							className: "flex flex-wrap items-center justify-between gap-2",
+							children: [/* @__PURE__ */ import_jsx_runtime.jsx("label", {
+								className: "text-xs font-medium text-slate-700",
+								children: "আপডেট ম্যানিফেস্ট URL (স্বয়ংক্রিয়ভাবে সেট করা)"
+							}), /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+								className: "flex items-center gap-3",
+								children: [editingManifestUrl && /* @__PURE__ */ import_jsx_runtime.jsx("button", {
+									type: "button",
+									onClick: () => {
+										const updated = {
+											...formSettings,
+											updateManifestUrl: "https://github.com/ashikurrahmanonik/Boi-Khata-apk/releases/latest/download/version-manifest.json",
+											githubRepoSlug: "ashikurrahmanonik/Boi-Khata-apk"
+										};
+										setFormSettings(updated);
+										onSaveSettings(updated);
+										setEditingManifestUrl(false);
+										setStatusMessage({
+											type: "success",
+											text: "ডিফল্ট GitHub Releases ম্যানিফেস্ট URL পুনরায় সেট করা হয়েছে।"
+										});
+									},
+									className: "text-[11px] font-medium text-emerald-900 hover:underline",
+									children: "ডিফল্ট URL"
+								}), /* @__PURE__ */ import_jsx_runtime.jsx("button", {
+									type: "button",
+									onClick: () => setEditingManifestUrl((v) => !v),
+									className: "text-[11px] font-medium text-slate-600 hover:text-slate-900",
+									children: editingManifestUrl ? "লুকান" : "পরিবর্তন করুন"
+								})]
+							})]
+						}), editingManifestUrl ? /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+							className: "space-y-2",
+							children: [/* @__PURE__ */ import_jsx_runtime.jsx("input", {
 								type: "url",
 								value: formSettings.updateManifestUrl,
 								onChange: (e) => setFormSettings((s) => ({
 									...s,
 									updateManifestUrl: e.target.value
 								})),
-								placeholder: "https://github.com/USERNAME/REPO/releases/latest/download/version-manifest.json",
-								className: "w-full h-10 px-3 text-xs bg-white border border-slate-200 rounded-lg"
+								placeholder: DEFAULT_UPDATE_MANIFEST_URL,
+								className: "w-full h-10 px-3 text-xs bg-white border border-slate-300 rounded-lg font-mono"
+							}), /* @__PURE__ */ import_jsx_runtime.jsx("button", {
+								type: "button",
+								onClick: () => {
+									const nextUrl = formSettings.updateManifestUrl.trim() || "https://github.com/ashikurrahmanonik/Boi-Khata-apk/releases/latest/download/version-manifest.json";
+									if (!isAllowedGitHubHttpsUrl(nextUrl)) {
+										setUpdateStatus({
+											kind: "error",
+											message: "নিরাপত্তার কারণে শুধুমাত্র GitHub HTTPS URL সংরক্ষণ করা যাবে।"
+										});
+										return;
+									}
+									const updated = {
+										...formSettings,
+										updateManifestUrl: nextUrl
+									};
+									setFormSettings(updated);
+									onSaveSettings(updated);
+									setEditingManifestUrl(false);
+									setStatusMessage({
+										type: "success",
+										text: "আপডেট ম্যানিফেস্ট URL সংরক্ষিত হয়েছে।"
+									});
+								},
+								className: "min-h-[36px] px-3 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800",
+								children: "URL সংরক্ষণ করুন"
+							})]
+						}) : /* @__PURE__ */ import_jsx_runtime.jsx("div", {
+							className: "text-[11px] font-mono text-slate-600 break-all leading-relaxed",
+							children: activeManifestUrl
+						})]
+					}),
+					/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+						className: "flex flex-wrap gap-2",
+						children: [
+							/* @__PURE__ */ import_jsx_runtime.jsxs("button", {
+								type: "button",
+								disabled: checkingUpdate || downloadingUpdate,
+								onClick: () => void handleCheckUpdate(),
+								className: "min-h-[42px] inline-flex items-center gap-1.5 px-4 text-xs font-semibold text-white bg-emerald-900 rounded-lg hover:bg-emerald-950 disabled:opacity-60",
+								children: [/* @__PURE__ */ import_jsx_runtime.jsx(RefreshCw, { className: `h-4 w-4 ${checkingUpdate ? "animate-spin" : ""}` }), checkingUpdate ? "চেক করা হচ্ছে..." : "আপডেট চেক করুন"]
 							}),
-							/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
-								className: "flex flex-wrap gap-2 pt-1",
-								children: [/* @__PURE__ */ import_jsx_runtime.jsxs("button", {
-									type: "button",
-									disabled: checkingUpdate,
-									onClick: () => void handleCheckUpdate(),
-									className: "min-h-[42px] inline-flex items-center gap-1.5 px-4 text-xs font-semibold text-white bg-emerald-900 rounded-lg hover:bg-emerald-950 disabled:opacity-60",
-									children: [/* @__PURE__ */ import_jsx_runtime.jsx(RefreshCw, { className: `h-4 w-4 ${checkingUpdate ? "animate-spin" : ""}` }), checkingUpdate ? "চেক করা হচ্ছে..." : "আপডেট চেক করুন"]
-								}), /* @__PURE__ */ import_jsx_runtime.jsxs("button", {
-									type: "button",
-									disabled: busy,
-									onClick: () => void handleExport(),
-									className: "min-h-[42px] inline-flex items-center gap-1.5 px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-60",
-									children: [/* @__PURE__ */ import_jsx_runtime.jsx(Download, { className: "h-3.5 w-3.5" }), "আপডেটের আগে ব্যাকআপ নিন"]
-								})]
+							/* @__PURE__ */ import_jsx_runtime.jsxs("button", {
+								type: "button",
+								disabled: busy,
+								onClick: () => void handleExport(),
+								className: "min-h-[42px] inline-flex items-center gap-1.5 px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-60",
+								children: [/* @__PURE__ */ import_jsx_runtime.jsx(Download, { className: "h-3.5 w-3.5" }), "আপডেটের আগে ব্যাকআপ নিন"]
+							}),
+							/* @__PURE__ */ import_jsx_runtime.jsxs("a", {
+								href: GITHUB_RELEASES_PAGE_URL,
+								target: "_blank",
+								rel: "noopener noreferrer",
+								className: "min-h-[42px] inline-flex items-center gap-1.5 px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50",
+								children: [/* @__PURE__ */ import_jsx_runtime.jsx(ExternalLink, { className: "h-3.5 w-3.5" }), "GitHub Releases"]
 							})
 						]
+					}),
+					downloadingUpdate && /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+						className: "bg-emerald-50 border border-emerald-200 rounded-lg p-3.5 space-y-2",
+						children: [/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+							className: "flex items-center justify-between text-xs font-medium text-emerald-950",
+							children: [/* @__PURE__ */ import_jsx_runtime.jsx("span", { children: "নতুন APK ডাউনলোড হচ্ছে..." }), /* @__PURE__ */ import_jsx_runtime.jsx("span", {
+								className: "tabular-nums",
+								children: downloadProgress && downloadProgress.percent >= 0 ? `${toBnDigits(downloadProgress.percent)}%` : downloadProgress ? formatBytesMb(downloadProgress.receivedBytes) : "০%"
+							})]
+						}), /* @__PURE__ */ import_jsx_runtime.jsx("div", {
+							className: "w-full h-2 bg-emerald-100 rounded-full overflow-hidden",
+							children: /* @__PURE__ */ import_jsx_runtime.jsx("div", {
+								className: "h-full bg-emerald-800 transition-all duration-150",
+								style: { width: `${downloadProgress && downloadProgress.percent >= 0 ? Math.max(4, downloadProgress.percent) : 35}%` }
+							})
+						})]
 					}),
 					updateStatus?.kind === "up-to-date" && /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 						className: "bg-emerald-50 border border-emerald-200 rounded-lg px-3.5 py-2.5 text-xs text-emerald-950 flex items-center gap-2",
 						children: [/* @__PURE__ */ import_jsx_runtime.jsx(CircleCheck, { className: "h-4 w-4 text-emerald-800 shrink-0" }), /* @__PURE__ */ import_jsx_runtime.jsxs("span", { children: [
 							"আপনি সর্বশেষ ভার্সন (v",
-							"2.0.1",
+							installedApp.version,
+							", Build ",
+							toBnDigits(installedApp.versionCode),
 							") ব্যবহার করছেন।"
 						] })]
+					}),
+					updateStatus?.kind === "installer-ready" && /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+						className: "bg-emerald-50 border border-emerald-200 rounded-lg px-3.5 py-3 text-xs text-emerald-950 space-y-2.5",
+						children: [/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+							className: "flex items-start gap-2",
+							children: [/* @__PURE__ */ import_jsx_runtime.jsx(CircleCheck, { className: "h-4 w-4 text-emerald-800 shrink-0 mt-0.5" }), /* @__PURE__ */ import_jsx_runtime.jsx("span", { children: updateStatus.needsPermission || needsInstallPermission ? "নতুন APK ডাউনলোড ও যাচাই সম্পন্ন হয়েছে। Android সেটিংসে \"Install unknown apps\" অনুমতি চালু করে নিচের বাটনে চাপ দিন।" : "নতুন APK ডাউনলোড ও যাচাই সম্পন্ন হয়েছে। Android Package Installer চালু না হলে নিচের বাটনে চাপ দিন।" })]
+						}), /* @__PURE__ */ import_jsx_runtime.jsxs("button", {
+							type: "button",
+							onClick: () => void handleReopenInstaller(),
+							className: "min-h-[40px] inline-flex items-center gap-1.5 px-4 text-xs font-semibold text-white bg-emerald-900 rounded-lg hover:bg-emerald-950",
+							children: [/* @__PURE__ */ import_jsx_runtime.jsx(Smartphone, { className: "h-3.5 w-3.5" }), "ইনস্টলার আবার খুলুন"]
+						})]
 					}),
 					updateStatus?.kind === "error" && /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 						className: "bg-amber-50 border border-amber-200 rounded-lg px-3.5 py-2.5 text-xs text-amber-950 flex items-start gap-2",
@@ -19642,24 +19929,54 @@ var BackupSettingsView = ({ sales, priceEntries, customPriceItems, categories, p
 						children: [
 							/* @__PURE__ */ import_jsx_runtime.jsxs("div", { children: [/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 								className: "text-sm font-semibold text-emerald-950",
-								children: ["নতুন আপডেট পাওয়া গেছে: v", updateStatus.manifest.version]
+								children: [
+									"নতুন আপডেট পাওয়া গেছে: v",
+									updateStatus.manifest.version,
+									updateStatus.manifest.versionCode > 0 && /* @__PURE__ */ import_jsx_runtime.jsxs("span", {
+										className: "font-normal text-xs text-emerald-900",
+										children: [
+											" ",
+											"(Build ",
+											toBnDigits(updateStatus.manifest.versionCode),
+											")"
+										]
+									}),
+									updateStatus.manifest.apkSizeBytes ? /* @__PURE__ */ import_jsx_runtime.jsxs("span", {
+										className: "font-normal text-xs text-slate-600",
+										children: [
+											" ",
+											"· ",
+											formatBytesMb(updateStatus.manifest.apkSizeBytes)
+										]
+									}) : null
+								]
 							}), updateStatus.manifest.releaseNotes && /* @__PURE__ */ import_jsx_runtime.jsx("p", {
 								className: "text-xs text-slate-700 mt-1 whitespace-pre-line",
 								children: updateStatus.manifest.releaseNotes
 							})] }),
-							/* @__PURE__ */ import_jsx_runtime.jsx("div", {
-								className: "text-[11px] text-slate-600",
-								children: "নিরাপদ আপডেট: একই Application ID ও Signing Key থাকলে আপনার পুরোনো সব বিক্রয় ও মূল্য অক্ষত থাকবে। তবুও আপডেটের আগে একটি JSON ব্যাকআপ নেওয়ার পরামর্শ দেওয়া হয়।"
+							/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+								className: "bg-amber-50/90 border border-amber-200 rounded-lg px-3 py-2 text-[11px] text-amber-950 flex items-start gap-2",
+								children: [/* @__PURE__ */ import_jsx_runtime.jsx(TriangleAlert, { className: "h-3.5 w-3.5 text-amber-700 shrink-0 mt-0.5" }), /* @__PURE__ */ import_jsx_runtime.jsxs("span", { children: [
+									"সতর্কতা: একই Application ID ও Signing Key থাকায় পুরোনো ডাটা অক্ষত থাকবে। তবুও আপডেট শুরু করার আগে অবশ্যই একটি ",
+									/* @__PURE__ */ import_jsx_runtime.jsx("strong", { children: "JSON ব্যাকআপ" }),
+									" ডাউনলোড করে রাখুন।"
+								] })]
 							}),
-							/* @__PURE__ */ import_jsx_runtime.jsx("div", {
+							/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
 								className: "flex flex-wrap gap-2",
-								children: /* @__PURE__ */ import_jsx_runtime.jsxs("a", {
+								children: [/* @__PURE__ */ import_jsx_runtime.jsxs("button", {
+									type: "button",
+									disabled: downloadingUpdate,
+									onClick: () => setBackupWarningManifest(updateStatus.manifest),
+									className: "min-h-[42px] inline-flex items-center gap-1.5 px-4 text-xs font-semibold text-white bg-emerald-900 rounded-lg hover:bg-emerald-950 disabled:opacity-60",
+									children: [/* @__PURE__ */ import_jsx_runtime.jsx(Download, { className: "h-3.5 w-3.5" }), isNativeAndroid() ? "ডাউনলোড ও আপডেট করুন" : "আপডেট নির্দেশনা দেখুন"]
+								}), /* @__PURE__ */ import_jsx_runtime.jsxs("a", {
 									href: updateStatus.manifest.apkUrl,
 									target: "_blank",
 									rel: "noopener noreferrer",
-									className: "min-h-[42px] inline-flex items-center gap-1.5 px-4 text-xs font-semibold text-white bg-emerald-900 rounded-lg hover:bg-emerald-950",
-									children: [/* @__PURE__ */ import_jsx_runtime.jsx(ExternalLink, { className: "h-3.5 w-3.5" }), "নতুন APK ডাউনলোড ও ইনস্টল করুন"]
-								})
+									className: "min-h-[42px] inline-flex items-center gap-1.5 px-3.5 text-xs font-medium text-emerald-950 bg-white border border-emerald-900/20 rounded-lg hover:bg-emerald-50",
+									children: [/* @__PURE__ */ import_jsx_runtime.jsx(ExternalLink, { className: "h-3.5 w-3.5" }), "ব্রাউজার থেকে ডাউনলোড"]
+								})]
 							})
 						]
 					}),
@@ -19795,6 +20112,84 @@ var BackupSettingsView = ({ sales, priceEntries, customPriceItems, categories, p
 				destructive: true,
 				onConfirm: () => void handleConfirmReset(),
 				onCancel: () => setConfirmResetOpen(false)
+			}),
+			backupWarningManifest && /* @__PURE__ */ import_jsx_runtime.jsx("div", {
+				className: "fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4",
+				role: "dialog",
+				"aria-modal": "true",
+				"aria-labelledby": "update-backup-warning-title",
+				children: /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+					className: "w-full max-w-md max-h-[calc(100dvh-2rem)] overflow-y-auto bg-white rounded-2xl border border-slate-200 p-5 space-y-4",
+					children: [
+						/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+							className: "flex items-start gap-3",
+							children: [/* @__PURE__ */ import_jsx_runtime.jsx("div", {
+								className: "p-2 rounded-xl bg-amber-50 text-amber-700 shrink-0",
+								children: /* @__PURE__ */ import_jsx_runtime.jsx(TriangleAlert, { className: "h-5 w-5" })
+							}), /* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+								className: "min-w-0",
+								children: [/* @__PURE__ */ import_jsx_runtime.jsx("h3", {
+									id: "update-backup-warning-title",
+									className: "text-base font-bold text-slate-900",
+									children: "আপডেটের আগে JSON ব্যাকআপ নিন"
+								}), /* @__PURE__ */ import_jsx_runtime.jsxs("p", {
+									className: "text-xs text-slate-600 mt-1 leading-relaxed",
+									children: [
+										/* @__PURE__ */ import_jsx_runtime.jsxs("strong", { children: ["v", backupWarningManifest.version] }),
+										" ইনস্টল করার আগে আপনার",
+										" ",
+										toBnDigits(sales.length),
+										"টি বিক্রয় ও ",
+										toBnDigits(priceEntries.length),
+										"টি মূল্যের তথ্য সুরক্ষিত রাখতে একটি JSON ব্যাকআপ সংরক্ষণ করার পরামর্শ দেওয়া হচ্ছে।"
+									]
+								})]
+							})]
+						}),
+						/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+							className: "rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 text-xs text-slate-700 space-y-0.5",
+							children: [/* @__PURE__ */ import_jsx_runtime.jsxs("div", { children: ["সর্বশেষ ব্যাকআপ: ", formatBackupAge(settings.lastBackupAt)] }), needsBackupHint ? /* @__PURE__ */ import_jsx_runtime.jsx("div", {
+								className: "text-amber-800 font-medium",
+								children: "সতর্কতা: সর্বশেষ ব্যাকআপের পর নতুন তথ্য যোগ বা পরিবর্তন হয়েছে।"
+							}) : /* @__PURE__ */ import_jsx_runtime.jsx("div", {
+								className: "text-emerald-800 font-medium",
+								children: "আপনার বর্তমান তথ্যের ব্যাকআপ নেওয়া আছে।"
+							})]
+						}),
+						/* @__PURE__ */ import_jsx_runtime.jsxs("div", {
+							className: "flex flex-col gap-2",
+							children: [
+								/* @__PURE__ */ import_jsx_runtime.jsxs("button", {
+									type: "button",
+									disabled: busy,
+									onClick: () => void handleExport(),
+									className: "min-h-[44px] w-full inline-flex items-center justify-center gap-2 px-4 text-sm font-semibold text-emerald-950 bg-emerald-50 border border-emerald-900/20 rounded-xl hover:bg-emerald-100 disabled:opacity-60",
+									children: [/* @__PURE__ */ import_jsx_runtime.jsx(Download, { className: "h-4 w-4" }), busy ? "ব্যাকআপ সংরক্ষিত হচ্ছে..." : "আগে JSON ব্যাকআপ নিন"]
+								}),
+								isNativeAndroid() ? /* @__PURE__ */ import_jsx_runtime.jsxs("button", {
+									type: "button",
+									disabled: downloadingUpdate,
+									onClick: () => void handleStartApkDownloadAndInstall(backupWarningManifest),
+									className: "min-h-[44px] w-full inline-flex items-center justify-center gap-2 px-4 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-950 disabled:opacity-60",
+									children: [/* @__PURE__ */ import_jsx_runtime.jsx(Smartphone, { className: "h-4 w-4" }), "ডাউনলোড ও আপডেট শুরু করুন"]
+								}) : /* @__PURE__ */ import_jsx_runtime.jsxs("a", {
+									href: backupWarningManifest.apkUrl,
+									target: "_blank",
+									rel: "noopener noreferrer",
+									onClick: () => setBackupWarningManifest(null),
+									className: "min-h-[44px] w-full inline-flex items-center justify-center gap-2 px-4 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-950",
+									children: [/* @__PURE__ */ import_jsx_runtime.jsx(ExternalLink, { className: "h-4 w-4" }), "ব্রাউজার থেকে APK ডাউনলোড করুন"]
+								}),
+								/* @__PURE__ */ import_jsx_runtime.jsx("button", {
+									type: "button",
+									onClick: () => setBackupWarningManifest(null),
+									className: "min-h-[40px] w-full px-4 text-xs font-medium text-slate-600 hover:text-slate-900",
+									children: "বাতিল"
+								})
+							]
+						})
+					]
+				})
 			})
 		]
 	});

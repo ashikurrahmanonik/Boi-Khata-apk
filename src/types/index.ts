@@ -224,6 +224,8 @@ export interface UpdateManifest {
   apkUrl: string;
   minSupportedVersion: string;
   publishedAt?: string;
+  apkSizeBytes?: number;
+  sha256?: string;
 }
 
 export interface BackupPayload {

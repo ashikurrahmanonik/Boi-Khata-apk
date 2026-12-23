@@ -29,11 +29,28 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.provider.Settings;
+
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -48,8 +65,21 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class BoiKhataNativePlugin extends Plugin {
 
     private static final String SUBFOLDER = "BoikHata";
+    private static final String UPDATES_SUBDIR = "updates";
+    private static final int MAX_REDIRECTS = 5;
+    private static final int MAX_MANIFEST_BYTES = 256 * 1024;
+    private static final int CONNECT_TIMEOUT_MS = 15000;
+    private static final int READ_TIMEOUT_MS = 30000;
+    private static final Set<String> ALLOWED_UPDATE_HOSTS = new HashSet<>(Arrays.asList(
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+            "raw.githubusercontent.com"
+    ));
+
     // Keep a strong reference so GC never destroys the WebView while PrintManager renders it.
     private WebView activePrintWebView;
+    private final ExecutorService networkExecutor = Executors.newSingleThreadExecutor();
 
     @PluginMethod
     public void printHtml(final PluginCall call) {
@@ -271,6 +301,377 @@ public class BoiKhataNativePlugin extends Plugin {
         }
     }
 
+    @PluginMethod
+    public void getAppInfo(PluginCall call) {
+        Context context = getContext();
+        if (context == null) {
+            call.reject("অ্যাপের তথ্য পাওয়া যায়নি।");
+            return;
+        }
+        try {
+            PackageManager pm = context.getPackageManager();
+            PackageInfo info = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                    ? pm.getPackageInfo(context.getPackageName(), PackageManager.PackageInfoFlags.of(0))
+                    : pm.getPackageInfo(context.getPackageName(), 0);
+            long versionCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                    ? info.getLongVersionCode()
+                    : info.versionCode;
+            String versionName = info.versionName != null ? info.versionName : "0.0.0";
+
+            JSObject result = new JSObject();
+            result.put("packageName", context.getPackageName());
+            result.put("versionName", versionName);
+            result.put("versionCode", versionCode);
+            call.resolve(result);
+        } catch (Exception ex) {
+            call.reject("অ্যাপ ভার্সন পড়া যায়নি: " + ex.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void fetchTextUrl(final PluginCall call) {
+        final String rawUrl = call.getString("url", "");
+        if (rawUrl == null || rawUrl.trim().isEmpty()) {
+            call.reject("ম্যানিফেস্ট URL পাওয়া যায়নি।");
+            return;
+        }
+        final String trimmedUrl = rawUrl.trim();
+        if (!isAllowedGitHubHttpsUrl(trimmedUrl)) {
+            call.reject("নিরাপত্তার কারণে শুধুমাত্র GitHub HTTPS লিংক অনুমোদিত।");
+            return;
+        }
+
+        networkExecutor.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                conn = openAllowedHttpsConnection(trimmedUrl, "application/json, text/plain, */*");
+                int status = conn.getResponseCode();
+                if (status < 200 || status >= 300) {
+                    call.reject("সার্ভার থেকে উত্তর পাওয়া যায়নি (কোড " + status + ")।");
+                    return;
+                }
+                try (InputStream in = new BufferedInputStream(conn.getInputStream());
+                     ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                    byte[] buffer = new byte[8192];
+                    int read;
+                    int total = 0;
+                    while ((read = in.read(buffer)) != -1) {
+                        total += read;
+                        if (total > MAX_MANIFEST_BYTES) {
+                            call.reject("ম্যানিফেস্ট ফাইলটি অস্বাভাবিক বড়।");
+                            return;
+                        }
+                        out.write(buffer, 0, read);
+                    }
+                    JSObject result = new JSObject();
+                    result.put("ok", true);
+                    result.put("status", status);
+                    result.put("body", out.toString(StandardCharsets.UTF_8.name()));
+                    call.resolve(result);
+                }
+            } catch (Exception ex) {
+                call.reject("তথ্য আনা যায়নি: " + (ex.getMessage() != null ? ex.getMessage() : "নেটওয়ার্ক ত্রুটি"));
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        });
+    }
+
+    @PluginMethod
+    public void downloadAndInstallApk(final PluginCall call) {
+        final String rawUrl = call.getString("apkUrl", "");
+        final String rawVersion = call.getString("version", "latest");
+        final String expectedSha256 = call.getString("expectedSha256", "");
+
+        if (rawUrl == null || rawUrl.trim().isEmpty()) {
+            call.reject("APK ডাউনলোড লিংক পাওয়া যায়নি।");
+            return;
+        }
+        final String trimmedUrl = rawUrl.trim();
+        if (!isAllowedGitHubHttpsUrl(trimmedUrl)) {
+            call.reject("নিরাপত্তার কারণে শুধুমাত্র GitHub HTTPS APK লিংক অনুমোদিত।");
+            return;
+        }
+
+        final Context context = getContext();
+        final Activity activity = getActivity();
+        if (context == null || activity == null) {
+            call.reject("ডাউনলোড সার্ভিস চালু করা যায়নি।");
+            return;
+        }
+
+        final String safeVer = sanitizeFilename(
+                (rawVersion != null ? rawVersion : "latest").replaceAll("[^0-9A-Za-z._-]", ""),
+                "latest"
+        );
+        final String apkFilename = "boikhata-update-" + safeVer + ".apk";
+
+        networkExecutor.execute(() -> {
+            HttpURLConnection conn = null;
+            File outFile = null;
+            try {
+                File updatesDir = new File(context.getCacheDir(), UPDATES_SUBDIR);
+                if (!updatesDir.exists() && !updatesDir.mkdirs()) {
+                    call.reject("আপডেট ফোল্ডার তৈরি করা যায়নি।");
+                    return;
+                }
+
+                // Clean older cached update APKs before downloading the new one
+                File[] oldFiles = updatesDir.listFiles();
+                if (oldFiles != null) {
+                    for (File old : oldFiles) {
+                        if (old.isFile() && old.getName().endsWith(".apk")) {
+                            //noinspection ResultOfMethodCallIgnored
+                            old.delete();
+                        }
+                    }
+                }
+
+                outFile = new File(updatesDir, apkFilename);
+                String canonicalDir = updatesDir.getCanonicalPath() + File.separator;
+                if (!outFile.getCanonicalPath().startsWith(canonicalDir)) {
+                    call.reject("অবৈধ ফাইল পথ শনাক্ত হয়েছে।");
+                    return;
+                }
+
+                conn = openAllowedHttpsConnection(trimmedUrl, "application/vnd.android.package-archive, */*");
+                int status = conn.getResponseCode();
+                if (status < 200 || status >= 300) {
+                    call.reject("APK ডাউনলোড করা যায়নি (কোড " + status + ")।");
+                    return;
+                }
+
+                long totalBytes = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+                        ? conn.getContentLengthLong()
+                        : conn.getContentLength();
+
+                MessageDigest digest = (expectedSha256 != null && expectedSha256.trim().length() == 64)
+                        ? MessageDigest.getInstance("SHA-256")
+                        : null;
+
+                long receivedBytes = 0;
+                int lastPercent = -1;
+                try (InputStream in = new BufferedInputStream(conn.getInputStream());
+                     FileOutputStream fos = new FileOutputStream(outFile, false)) {
+                    byte[] buffer = new byte[16384];
+                    int read;
+                    while ((read = in.read(buffer)) != -1) {
+                        fos.write(buffer, 0, read);
+                        if (digest != null) {
+                            digest.update(buffer, 0, read);
+                        }
+                        receivedBytes += read;
+                        int percent = totalBytes > 0
+                                ? (int) Math.min(100, Math.round((receivedBytes * 100.0) / totalBytes))
+                                : -1;
+                        if (percent != lastPercent && (percent < 0 || percent == 100 || percent - lastPercent >= 2)) {
+                            lastPercent = percent;
+                            JSObject prog = new JSObject();
+                            prog.put("percent", percent);
+                            prog.put("receivedBytes", receivedBytes);
+                            prog.put("totalBytes", totalBytes);
+                            notifyListeners("apkDownloadProgress", prog);
+                        }
+                    }
+                    fos.flush();
+                }
+
+                if (outFile.length() < 1024 || !hasZipMagicBytes(outFile)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    outFile.delete();
+                    call.reject("ডাউনলোড করা ফাইলটি বৈধ APK নয়। অনুগ্রহ করে পরে আবার চেষ্টা করুন।");
+                    return;
+                }
+
+                if (digest != null) {
+                    String actualSha = bytesToHex(digest.digest());
+                    if (!actualSha.equalsIgnoreCase(expectedSha256.trim())) {
+                        //noinspection ResultOfMethodCallIgnored
+                        outFile.delete();
+                        call.reject("APK ফাইল যাচাই ব্যর্থ হয়েছে (SHA-256 মিলেনি)। নিরাপদ থাকার জন্য ইনস্টল বাতিল করা হয়েছে।");
+                        return;
+                    }
+                }
+
+                final File verifiedApk = outFile;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                        && !context.getPackageManager().canRequestPackageInstalls()) {
+                    activity.runOnUiThread(() -> {
+                        try {
+                            Intent permIntent = new Intent(
+                                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:" + context.getPackageName())
+                            );
+                            permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            activity.startActivity(permIntent);
+                        } catch (Exception ignored) {
+                            // User can still enable permission manually from app settings
+                        }
+                    });
+                    JSObject result = new JSObject();
+                    result.put("ok", true);
+                    result.put("needsInstallPermission", true);
+                    result.put("filename", verifiedApk.getName());
+                    call.resolve(result);
+                    return;
+                }
+
+                launchPackageInstaller(activity, context, verifiedApk);
+                JSObject result = new JSObject();
+                result.put("ok", true);
+                result.put("needsInstallPermission", false);
+                result.put("filename", verifiedApk.getName());
+                call.resolve(result);
+            } catch (Exception ex) {
+                if (outFile != null && outFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    outFile.delete();
+                }
+                call.reject("APK ডাউনলোড বা ইনস্টল করা যায়নি: " + (ex.getMessage() != null ? ex.getMessage() : "ত্রুটি"));
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        });
+    }
+
+    @PluginMethod
+    public void installDownloadedApk(PluginCall call) {
+        String rawFilename = call.getString("filename", "");
+        Context context = getContext();
+        Activity activity = getActivity();
+        if (context == null || activity == null) {
+            call.reject("ইনস্টলার চালু করা যায়নি।");
+            return;
+        }
+        String safeName = sanitizeFilename(rawFilename, "");
+        if (safeName.isEmpty() || !safeName.endsWith(".apk")) {
+            call.reject("ডাউনলোড করা APK ফাইল পাওয়া যায়নি।");
+            return;
+        }
+        try {
+            File updatesDir = new File(context.getCacheDir(), UPDATES_SUBDIR);
+            File apkFile = new File(updatesDir, safeName);
+            String canonicalDir = updatesDir.getCanonicalPath() + File.separator;
+            if (!apkFile.getCanonicalPath().startsWith(canonicalDir) || !apkFile.exists()) {
+                call.reject("ডাউনলোড করা APK ফাইল পাওয়া যায়নি। আবার ডাউনলোড করুন।");
+                return;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    && !context.getPackageManager().canRequestPackageInstalls()) {
+                Intent permIntent = new Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + context.getPackageName())
+                );
+                permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                activity.startActivity(permIntent);
+                JSObject result = new JSObject();
+                result.put("ok", true);
+                result.put("needsInstallPermission", true);
+                result.put("filename", safeName);
+                call.resolve(result);
+                return;
+            }
+            launchPackageInstaller(activity, context, apkFile);
+            JSObject result = new JSObject();
+            result.put("ok", true);
+            result.put("needsInstallPermission", false);
+            result.put("filename", safeName);
+            call.resolve(result);
+        } catch (Exception ex) {
+            call.reject("Android Package Installer খোলা যায়নি: " + ex.getMessage());
+        }
+    }
+
+    private void launchPackageInstaller(Activity activity, Context context, File apkFile) {
+        final Uri apkUri = FileProvider.getUriForFile(
+                context,
+                context.getPackageName() + ".fileprovider",
+                apkFile
+        );
+        activity.runOnUiThread(() -> {
+            try {
+                Intent installIntent = new Intent(Intent.ACTION_VIEW);
+                installIntent.setDataAndType(apkUri, "application/vnd.android.package-archive");
+                installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                installIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                activity.startActivity(installIntent);
+            } catch (Exception ignored) {
+                // Handled gracefully if launcher cannot resolve installer activity
+            }
+        });
+    }
+
+    private boolean isAllowedGitHubHttpsUrl(String urlString) {
+        try {
+            URL url = new URL(urlString);
+            String protocol = url.getProtocol();
+            String host = url.getHost();
+            return "https".equalsIgnoreCase(protocol)
+                    && host != null
+                    && ALLOWED_UPDATE_HOSTS.contains(host.toLowerCase(Locale.US));
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private HttpURLConnection openAllowedHttpsConnection(String startUrl, String acceptHeader)
+            throws IOException {
+        String currentUrl = startUrl;
+        for (int hops = 0; hops <= MAX_REDIRECTS; hops++) {
+            if (!isAllowedGitHubHttpsUrl(currentUrl)) {
+                throw new IOException("অননুমোদিত রিডাইরেক্ট লিংক ব্লক করা হয়েছে।");
+            }
+            HttpURLConnection conn = (HttpURLConnection) new URL(currentUrl).openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setRequestProperty("Accept", acceptHeader);
+            conn.setRequestProperty("Cache-Control", "no-cache");
+            conn.setRequestProperty("User-Agent", "BoikHata-Android-Updater");
+            conn.connect();
+
+            int status = conn.getResponseCode();
+            if (status == HttpURLConnection.HTTP_MOVED_TEMP
+                    || status == HttpURLConnection.HTTP_MOVED_PERM
+                    || status == HttpURLConnection.HTTP_SEE_OTHER
+                    || status == 307
+                    || status == 308) {
+                String location = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (location == null || location.trim().isEmpty()) {
+                    throw new IOException("রিডাইরেক্ট লিংক পাওয়া যায়নি।");
+                }
+                URL resolved = new URL(new URL(currentUrl), location.trim());
+                currentUrl = resolved.toString();
+                continue;
+            }
+            return conn;
+        }
+        throw new IOException("অতিরিক্ত রিডাইরেক্ট হয়েছে।");
+    }
+
+    private boolean hasZipMagicBytes(File file) {
+        byte[] magic = new byte[4];
+        try (FileInputStream fis = new FileInputStream(file)) {
+            int n = fis.read(magic);
+            return n == 4 && magic[0] == 0x50 && magic[1] == 0x4B && magic[2] == 0x03 && magic[3] == 0x04;
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    private String bytesToHex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
+            sb.append(String.format(Locale.US, "%02x", b & 0xFF));
+        }
+        return sb.toString();
+    }
+
     private JSObject saveToMediaStoreDownloads(
             Context context, String desiredName, String mimeType, byte[] bytes
     ) throws IOException {
@@ -467,6 +868,7 @@ public class BoiKhataNativePlugin extends Plugin {
             }
             activePrintWebView = null;
         }
+        networkExecutor.shutdownNow();
         super.handleOnDestroy();
     }
 }

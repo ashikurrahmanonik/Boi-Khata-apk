@@ -16,7 +16,25 @@ import {
   DEFAULT_PUBLISHERS,
   DEFAULT_REPORT_PREFERENCES,
   DEFAULT_SETTINGS,
+  DEFAULT_UPDATE_MANIFEST_URL,
+  GITHUB_REPO_SLUG,
 } from './defaults';
+
+function normalizeManifestUrl(url: string | undefined | null): string {
+  const trimmed = (url || '').trim();
+  if (!trimmed || /USERNAME\/REPO/i.test(trimmed)) {
+    return DEFAULT_UPDATE_MANIFEST_URL;
+  }
+  return trimmed;
+}
+
+function normalizeRepoSlug(slug: string | undefined | null): string {
+  const trimmed = (slug || '').trim();
+  if (!trimmed || /USERNAME\/REPO/i.test(trimmed)) {
+    return GITHUB_REPO_SLUG;
+  }
+  return trimmed;
+}
 import {
   buildPriceKey,
   getSaleFingerprint,
@@ -327,7 +345,20 @@ export async function loadAllData(): Promise<HydratedState> {
     settings = { ...DEFAULT_SETTINGS };
     await putOneInStore(db, STORES.meta, settings);
   } else {
-    settings = { ...DEFAULT_SETTINGS, ...settings, id: 'app-settings' };
+    const normalizedUrl = normalizeManifestUrl(settings.updateManifestUrl);
+    const normalizedSlug = normalizeRepoSlug(settings.githubRepoSlug);
+    const needsSettingsSave =
+      normalizedUrl !== settings.updateManifestUrl || normalizedSlug !== settings.githubRepoSlug;
+    settings = {
+      ...DEFAULT_SETTINGS,
+      ...settings,
+      id: 'app-settings',
+      updateManifestUrl: normalizedUrl,
+      githubRepoSlug: normalizedSlug,
+    };
+    if (needsSettingsSave) {
+      await putOneInStore(db, STORES.meta, settings);
+    }
   }
 
   if (!reportPreferences) {
@@ -446,6 +477,8 @@ export async function replaceAllDataFromBackup(payload: BackupPayload): Promise<
     ...DEFAULT_SETTINGS,
     ...payload.data.settings,
     id: 'app-settings',
+    updateManifestUrl: normalizeManifestUrl(payload.data.settings?.updateManifestUrl),
+    githubRepoSlug: normalizeRepoSlug(payload.data.settings?.githubRepoSlug),
     dataModifiedAfterBackup: false,
   };
   const nextReportPrefs: ReportPreferences = {
@@ -608,8 +641,12 @@ export async function mergeDataFromBackup(
     shopNameBn: current.settings.shopNameBn || payload.data.settings?.shopNameBn || '',
     contactInfo: current.settings.contactInfo || payload.data.settings?.contactInfo || '',
     address: current.settings.address || payload.data.settings?.address || '',
-    updateManifestUrl:
-      current.settings.updateManifestUrl || payload.data.settings?.updateManifestUrl || '',
+    updateManifestUrl: normalizeManifestUrl(
+      current.settings.updateManifestUrl || payload.data.settings?.updateManifestUrl
+    ),
+    githubRepoSlug: normalizeRepoSlug(
+      current.settings.githubRepoSlug || payload.data.settings?.githubRepoSlug
+    ),
     dataModifiedAfterBackup: true,
   };
 

@@ -16,6 +16,10 @@ export const APP_VERSION = '2.0.1';
 export const APP_VERSION_CODE = 3;
 export const SCHEMA_VERSION = 2;
 
+export const GITHUB_REPO_SLUG = 'ashikurrahmanonik/Boi-Khata-apk';
+export const GITHUB_RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO_SLUG}/releases/latest`;
+export const DEFAULT_UPDATE_MANIFEST_URL = `https://github.com/${GITHUB_REPO_SLUG}/releases/latest/download/version-manifest.json`;
+
 export const DEFAULT_CATEGORIES: BookCategory[] = [
   {
     id: 'school',
@@ -105,8 +109,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   currencySymbol: '৳',
   lastBackupAt: null,
   dataModifiedAfterBackup: false,
-  updateManifestUrl: '',
-  githubRepoSlug: '',
+  updateManifestUrl: DEFAULT_UPDATE_MANIFEST_URL,
+  githubRepoSlug: GITHUB_REPO_SLUG,
 };
 
 export const DEFAULT_REPORT_PREFERENCES: ReportPreferences = {

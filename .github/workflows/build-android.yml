@@ -21,7 +21,7 @@ on:
         description: 'Create GitHub Release with APK & version-manifest.json'
         required: false
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: write
@@ -179,19 +179,27 @@ jobs:
         run: |
           node -e '
             const fs = require("fs");
+            const crypto = require("crypto");
             const ver = process.env.VERSION;
             const code = Number(process.env.VERSION_CODE);
             const notes = process.env.NOTES || "";
             const repo = process.env.REPO;
+            const apkFile = `boikhata-v${ver}.apk`;
+            const buf = fs.readFileSync(apkFile);
+            const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
             const manifest = {
               version: ver,
               versionCode: code,
               releaseNotes: notes,
-              apkUrl: `https://github.com/${repo}/releases/download/v${ver}/boikhata-v${ver}.apk`,
+              apkUrl: `https://github.com/${repo}/releases/download/v${ver}/${apkFile}`,
+              apkSizeBytes: buf.length,
+              sha256,
               minSupportedVersion: "1.0.0",
               publishedAt: new Date().toISOString()
             };
             fs.writeFileSync("version-manifest.json", JSON.stringify(manifest, null, 2) + "\n");
+            console.log("Generated version-manifest.json:");
+            console.log(JSON.stringify(manifest, null, 2));
           '
 
       - name: Upload signed APK artifact
@@ -205,15 +213,73 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release)
+        if: |
+          startsWith(github.ref, 'refs/tags/v') ||
+          github.ref == 'refs/heads/main' ||
+          github.ref == 'refs/heads/master' ||
+          (github.event_name == 'workflow_dispatch' && inputs.create_release != false)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.version.outputs.version }}
-          name: বইখাতা v${{ steps.version.outputs.version }}
+          name: বইখাতা v${{ steps.version.outputs.version }} (build ${{ steps.version.outputs.code }})
           body: ${{ steps.version.outputs.notes }}
+          make_latest: true
           files: |
             boikhata-v${{ steps.version.outputs.version }}.apk
             version-manifest.json
+
+      - name: Verify published manifest URL and APK URL
+        if: |
+          startsWith(github.ref, 'refs/tags/v') ||
+          github.ref == 'refs/heads/main' ||
+          github.ref == 'refs/heads/master' ||
+          (github.event_name == 'workflow_dispatch' && inputs.create_release != false)
+        env:
+          REPO: ${{ github.repository }}
+          EXPECTED_VERSION: ${{ steps.version.outputs.version }}
+          EXPECTED_CODE: ${{ steps.version.outputs.code }}
+        run: |
+          LATEST_MANIFEST_URL="https://github.com/${REPO}/releases/latest/download/version-manifest.json"
+          echo "Checking manifest URL: $LATEST_MANIFEST_URL"
+          OK=0
+          for i in 1 2 3 4 5; do
+            if curl -fsSL --retry 2 --max-time 20 "$LATEST_MANIFEST_URL" -o /tmp/live-manifest.json; then
+              if node -e '
+                const fs = require("fs");
+                const m = JSON.parse(fs.readFileSync("/tmp/live-manifest.json", "utf8"));
+                if (m.version !== process.env.EXPECTED_VERSION) {
+                  throw new Error(`Expected version ${process.env.EXPECTED_VERSION}, got ${m.version}`);
+                }
+                if (Number(m.versionCode) !== Number(process.env.EXPECTED_CODE)) {
+                  throw new Error(`Expected versionCode ${process.env.EXPECTED_CODE}, got ${m.versionCode}`);
+                }
+                if (!/^https:\/\/github\.com\//.test(m.apkUrl || "")) {
+                  throw new Error(`Invalid apkUrl: ${m.apkUrl}`);
+                }
+                process.stdout.write(m.apkUrl);
+              ' > /tmp/live-apk-url.txt 2>/tmp/verify-err.txt; then
+                OK=1
+                break
+              fi
+            fi
+            echo "Attempt $i waiting for GitHub Releases CDN propagation..."
+            sleep 5
+          done
+          if [ "$OK" -ne 1 ]; then
+            cat /tmp/verify-err.txt 2>/dev/null || true
+            echo "::error::Published version-manifest.json verification failed."
+            exit 1
+          fi
+          APK_URL=$(cat /tmp/live-apk-url.txt)
+          echo "Checking APK URL: $APK_URL"
+          curl -fsSL -I --max-time 30 "$APK_URL" | head -n 20
+          {
+            echo "### Published Release Verified"
+            echo "- **Manifest URL:** ${LATEST_MANIFEST_URL}"
+            echo "- **APK URL:** ${APK_URL}"
+            echo "- **Version:** v${EXPECTED_VERSION} (versionCode ${EXPECTED_CODE})"
+          } >> "$GITHUB_STEP_SUMMARY"
+          rm -f /tmp/live-manifest.json /tmp/live-apk-url.txt /tmp/verify-err.txt
 
       - name: Clean up decoded keystore
         if: always()

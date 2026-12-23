@@ -25,15 +25,33 @@ import {
   SaleRecord,
   UpdateManifest,
 } from '../types';
-import { ACCOUNT_LABELS, APP_ID, APP_VERSION } from '../lib/defaults';
+import {
+  ACCOUNT_LABELS,
+  APP_ID,
+  APP_VERSION,
+  APP_VERSION_CODE,
+  DEFAULT_UPDATE_MANIFEST_URL,
+  GITHUB_REPO_SLUG,
+  GITHUB_RELEASES_PAGE_URL,
+} from '../lib/defaults';
 import { compareVersions, formatBackupAge, toBnDigits } from '../lib/pricing';
 import {
   buildBackupPayload,
   downloadJsonBackup,
+  isAllowedGitHubHttpsUrl,
   shareJsonBackup,
   validateAndPreviewBackup,
   validateUpdateManifest,
 } from '../lib/export';
+import {
+  addApkDownloadProgressListener,
+  isNativeAndroid,
+  nativeDownloadAndInstallApk,
+  nativeFetchText,
+  nativeGetAppInfo,
+  nativeInstallDownloadedApk,
+  type ApkDownloadProgress,
+} from '../lib/native';
 import { ConfirmModal } from './ConfirmModal';
 
 interface BackupSettingsViewProps {
@@ -89,13 +107,60 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
   }, [settings]);
 
   // App Update Checker states
+  const [installedApp, setInstalledApp] = useState<{ version: string; versionCode: number }>({
+    version: APP_VERSION,
+    versionCode: APP_VERSION_CODE,
+  });
+  const [editingManifestUrl, setEditingManifestUrl] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [downloadingUpdate, setDownloadingUpdate] = useState(false);
+  const [downloadProgress, setDownloadProgress] = useState<ApkDownloadProgress | null>(null);
+  const [cachedApkFilename, setCachedApkFilename] = useState<string | null>(null);
+  const [needsInstallPermission, setNeedsInstallPermission] = useState(false);
+  const [backupWarningManifest, setBackupWarningManifest] = useState<UpdateManifest | null>(null);
   const [updateStatus, setUpdateStatus] = useState<
     | null
     | { kind: 'up-to-date' }
     | { kind: 'available'; manifest: UpdateManifest }
+    | { kind: 'installer-ready'; filename: string; needsPermission: boolean }
     | { kind: 'error'; message: string }
   >(null);
+
+  useEffect(() => {
+    if (!isNativeAndroid()) return;
+    let active = true;
+    nativeGetAppInfo()
+      .then((info) => {
+        if (!active) return;
+        setInstalledApp({
+          version: info.versionName || APP_VERSION,
+          versionCode: Number(info.versionCode) || APP_VERSION_CODE,
+        });
+      })
+      .catch(() => {
+        // Fallback to bundled constants if plugin lookup fails
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isNativeAndroid()) return;
+    let handlePromise: Promise<{ remove: () => Promise<void> }> | null = null;
+    try {
+      handlePromise = addApkDownloadProgressListener((progress) => {
+        setDownloadProgress(progress);
+      });
+    } catch {
+      handlePromise = null;
+    }
+    return () => {
+      if (handlePromise) {
+        handlePromise.then((h) => h.remove()).catch(() => undefined);
+      }
+    };
+  }, []);
 
   const createPayload = () =>
     buildBackupPayload({
@@ -217,13 +282,27 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
     }
   };
 
+  const activeManifestUrl =
+    (formSettings.updateManifestUrl || '').trim() || DEFAULT_UPDATE_MANIFEST_URL;
+
+  const isManifestNewer = (manifest: UpdateManifest): boolean => {
+    const cmp = compareVersions(manifest.version, installedApp.version);
+    if (cmp > 0) return true;
+    if (cmp === 0 && manifest.versionCode > installedApp.versionCode) return true;
+    return false;
+  };
+
+  const formatBytesMb = (bytes?: number): string => {
+    if (!bytes || bytes <= 0) return '';
+    return `${toBnDigits((bytes / (1024 * 1024)).toFixed(1))} MB`;
+  };
+
   const handleCheckUpdate = async () => {
-    const url = (formSettings.updateManifestUrl || '').trim();
-    if (!url) {
+    const url = activeManifestUrl;
+    if (!isAllowedGitHubHttpsUrl(url)) {
       setUpdateStatus({
         kind: 'error',
-        message:
-          'প্রথমে GitHub Releases-এর version-manifest.json লিংক নিচে লিখে সেটিংস সংরক্ষণ করুন।',
+        message: 'নিরাপত্তার কারণে শুধুমাত্র GitHub HTTPS ম্যানিফেস্ট URL ব্যবহার করা যাবে।',
       });
       return;
     }
@@ -238,43 +317,127 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
 
     setCheckingUpdate(true);
     setUpdateStatus(null);
+    setNeedsInstallPermission(false);
     try {
-      const res = await fetch(url, { cache: 'no-store' });
-      if (!res.ok) {
-        throw new Error(`সার্ভার থেকে উত্তর পাওয়া যায়নি (কোড ${res.status})।`);
-      }
-      const json: unknown = await res.json();
-      const manifest = validateUpdateManifest(json);
-      if (!manifest) {
-        throw new Error('version-manifest.json ফাইলের ফরম্যাট সঠিক নয়।');
+      let rawText: string;
+      if (isNativeAndroid()) {
+        rawText = await nativeFetchText(url);
+      } else {
+        const res = await fetch(url, { cache: 'no-store' });
+        if (!res.ok) {
+          if (res.status === 404) {
+            throw new Error(
+              'GitHub Releases-এ এখনো কোনো version-manifest.json পাওয়া যায়নি। নতুন Release প্রকাশের পর আবার চেষ্টা করুন।'
+            );
+          }
+          throw new Error(`সার্ভার থেকে উত্তর পাওয়া যায়নি (কোড ${res.status})।`);
+        }
+        rawText = await res.text();
       }
 
-      if (compareVersions(manifest.version, APP_VERSION) > 0) {
+      const json: unknown = JSON.parse(rawText);
+      const manifest = validateUpdateManifest(json);
+      if (!manifest) {
+        throw new Error('version-manifest.json ফাইলের ফরম্যাট সঠিক নয় অথবা APK লিংক অনুমোদিত নয়।');
+      }
+
+      if (isManifestNewer(manifest)) {
         setUpdateStatus({ kind: 'available', manifest });
       } else {
         setUpdateStatus({ kind: 'up-to-date' });
       }
     } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : '';
+      const isCorsLike = /failed to fetch|networkerror|load failed/i.test(rawMsg);
       setUpdateStatus({
         kind: 'error',
-        message:
-          err instanceof Error
-            ? `আপডেট চেক করা যায়নি: ${err.message}`
-            : 'ইন্টারনেট বা ম্যানিফেস্ট URL পরীক্ষা করুন।',
+        message: isCorsLike
+          ? 'ওয়েব ব্রাউজারে GitHub Releases-এর CORS সীমাবদ্ধতার কারণে সরাসরি চেক করা যায়নি। Android অ্যাপ (APK) থেকে চেক করুন অথবা নিচের Releases লিংকটি খুলুন।'
+          : rawMsg
+          ? `আপডেট চেক করা যায়নি: ${rawMsg}`
+          : 'ইন্টারনেট সংযোগ বা GitHub Releases অবস্থা পরীক্ষা করুন।',
       });
     } finally {
       setCheckingUpdate(false);
     }
   };
 
+  const handleStartApkDownloadAndInstall = async (manifest: UpdateManifest) => {
+    setBackupWarningManifest(null);
+    if (!isAllowedGitHubHttpsUrl(manifest.apkUrl)) {
+      setUpdateStatus({
+        kind: 'error',
+        message: 'APK ডাউনলোড লিংকটি অনুমোদিত GitHub HTTPS ঠিকানা নয়।',
+      });
+      return;
+    }
+
+    if (!isNativeAndroid()) {
+      setUpdateStatus({
+        kind: 'error',
+        message:
+          'স্বয়ংক্রিয় APK ইনস্টল শুধুমাত্র Android অ্যাপে কাজ করে। ওয়েব থেকে নিচের ব্রাউজার ডাউনলোড লিংক ব্যবহার করুন।',
+      });
+      return;
+    }
+
+    setDownloadingUpdate(true);
+    setDownloadProgress({ percent: 0, receivedBytes: 0, totalBytes: manifest.apkSizeBytes || 0 });
+    setNeedsInstallPermission(false);
+    try {
+      const res = await nativeDownloadAndInstallApk({
+        apkUrl: manifest.apkUrl,
+        version: `${manifest.version}-${manifest.versionCode || 0}`,
+        expectedSha256: manifest.sha256,
+      });
+      setCachedApkFilename(res.filename);
+      setNeedsInstallPermission(res.needsInstallPermission);
+      setUpdateStatus({
+        kind: 'installer-ready',
+        filename: res.filename,
+        needsPermission: res.needsInstallPermission,
+      });
+    } catch (err) {
+      setUpdateStatus({
+        kind: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'APK ডাউনলোড বা Android ইনস্টলার চালু করা যায়নি।',
+      });
+    } finally {
+      setDownloadingUpdate(false);
+    }
+  };
+
+  const handleReopenInstaller = async () => {
+    if (!cachedApkFilename || !isNativeAndroid()) return;
+    try {
+      const res = await nativeInstallDownloadedApk(cachedApkFilename);
+      setNeedsInstallPermission(res.needsInstallPermission);
+      setUpdateStatus({
+        kind: 'installer-ready',
+        filename: res.filename,
+        needsPermission: res.needsInstallPermission,
+      });
+    } catch (err) {
+      setUpdateStatus({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Android Package Installer খোলা যায়নি।',
+      });
+    }
+  };
+
   const handleSaveShopSettings = (e: React.FormEvent) => {
     e.preventDefault();
+    const nextManifest = formSettings.updateManifestUrl.trim() || DEFAULT_UPDATE_MANIFEST_URL;
     onSaveSettings({
       ...formSettings,
       currencySymbol: formSettings.currencySymbol.trim() || '৳',
-      updateManifestUrl: formSettings.updateManifestUrl.trim(),
-      githubRepoSlug: formSettings.githubRepoSlug.trim(),
+      updateManifestUrl: nextManifest,
+      githubRepoSlug: formSettings.githubRepoSlug.trim() || GITHUB_REPO_SLUG,
     });
+    setEditingManifestUrl(false);
     setStatusMessage({ type: 'success', text: 'সেটিংস সফলভাবে সংরক্ষণ করা হয়েছে।' });
   };
 
@@ -512,59 +675,183 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
       {/* FREE ANDROID APK UPDATE SYSTEM */}
       <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
         <div className="flex items-start justify-between gap-3">
-          <div className="flex items-start gap-2.5">
+          <div className="flex items-start gap-2.5 min-w-0">
             <Smartphone className="h-5 w-5 text-emerald-900 shrink-0 mt-0.5" />
-            <div>
+            <div className="min-w-0">
               <h2 className="text-base font-semibold text-slate-900">
                 Android অ্যাপ আপডেট (GitHub Releases)
               </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                বর্তমান ভার্সন: <strong>v{APP_VERSION}</strong> · প্যাকেজ আইডি:{' '}
+              <p className="text-xs text-slate-500 mt-0.5 break-words">
+                বর্তমান ভার্সন: <strong>v{installedApp.version}</strong> (Build{' '}
+                {toBnDigits(installedApp.versionCode)}) · প্যাকেজ আইডি:{' '}
                 <span className="font-mono text-[11px]">{APP_ID}</span>
               </p>
             </div>
           </div>
         </div>
 
-        <div className="space-y-2">
-          <label className="block text-xs font-medium text-slate-700">
-            আপডেট ম্যানিফেস্ট URL (version-manifest.json)
-          </label>
-          <input
-            type="url"
-            value={formSettings.updateManifestUrl}
-            onChange={(e) =>
-              setFormSettings((s) => ({ ...s, updateManifestUrl: e.target.value }))
-            }
-            placeholder="https://github.com/USERNAME/REPO/releases/latest/download/version-manifest.json"
-            className="w-full h-10 px-3 text-xs bg-white border border-slate-200 rounded-lg"
-          />
-          <div className="flex flex-wrap gap-2 pt-1">
-            <button
-              type="button"
-              disabled={checkingUpdate}
-              onClick={() => void handleCheckUpdate()}
-              className="min-h-[42px] inline-flex items-center gap-1.5 px-4 text-xs font-semibold text-white bg-emerald-900 rounded-lg hover:bg-emerald-950 disabled:opacity-60"
-            >
-              <RefreshCw className={`h-4 w-4 ${checkingUpdate ? 'animate-spin' : ''}`} />
-              {checkingUpdate ? 'চেক করা হচ্ছে...' : 'আপডেট চেক করুন'}
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleExport()}
-              className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-60"
-            >
-              <Download className="h-3.5 w-3.5" />
-              আপডেটের আগে ব্যাকআপ নিন
-            </button>
+        <div className="space-y-2.5 rounded-lg bg-slate-50 border border-slate-200/80 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="text-xs font-medium text-slate-700">
+              আপডেট ম্যানিফেস্ট URL (স্বয়ংক্রিয়ভাবে সেট করা)
+            </label>
+            <div className="flex items-center gap-3">
+              {editingManifestUrl && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const updated = {
+                      ...formSettings,
+                      updateManifestUrl: DEFAULT_UPDATE_MANIFEST_URL,
+                      githubRepoSlug: GITHUB_REPO_SLUG,
+                    };
+                    setFormSettings(updated);
+                    onSaveSettings(updated);
+                    setEditingManifestUrl(false);
+                    setStatusMessage({
+                      type: 'success',
+                      text: 'ডিফল্ট GitHub Releases ম্যানিফেস্ট URL পুনরায় সেট করা হয়েছে।',
+                    });
+                  }}
+                  className="text-[11px] font-medium text-emerald-900 hover:underline"
+                >
+                  ডিফল্ট URL
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setEditingManifestUrl((v) => !v)}
+                className="text-[11px] font-medium text-slate-600 hover:text-slate-900"
+              >
+                {editingManifestUrl ? 'লুকান' : 'পরিবর্তন করুন'}
+              </button>
+            </div>
           </div>
+
+          {editingManifestUrl ? (
+            <div className="space-y-2">
+              <input
+                type="url"
+                value={formSettings.updateManifestUrl}
+                onChange={(e) =>
+                  setFormSettings((s) => ({ ...s, updateManifestUrl: e.target.value }))
+                }
+                placeholder={DEFAULT_UPDATE_MANIFEST_URL}
+                className="w-full h-10 px-3 text-xs bg-white border border-slate-300 rounded-lg font-mono"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  const nextUrl = formSettings.updateManifestUrl.trim() || DEFAULT_UPDATE_MANIFEST_URL;
+                  if (!isAllowedGitHubHttpsUrl(nextUrl)) {
+                    setUpdateStatus({
+                      kind: 'error',
+                      message: 'নিরাপত্তার কারণে শুধুমাত্র GitHub HTTPS URL সংরক্ষণ করা যাবে।',
+                    });
+                    return;
+                  }
+                  const updated = { ...formSettings, updateManifestUrl: nextUrl };
+                  setFormSettings(updated);
+                  onSaveSettings(updated);
+                  setEditingManifestUrl(false);
+                  setStatusMessage({ type: 'success', text: 'আপডেট ম্যানিফেস্ট URL সংরক্ষিত হয়েছে।' });
+                }}
+                className="min-h-[36px] px-3 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800"
+              >
+                URL সংরক্ষণ করুন
+              </button>
+            </div>
+          ) : (
+            <div className="text-[11px] font-mono text-slate-600 break-all leading-relaxed">
+              {activeManifestUrl}
+            </div>
+          )}
         </div>
+
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            disabled={checkingUpdate || downloadingUpdate}
+            onClick={() => void handleCheckUpdate()}
+            className="min-h-[42px] inline-flex items-center gap-1.5 px-4 text-xs font-semibold text-white bg-emerald-900 rounded-lg hover:bg-emerald-950 disabled:opacity-60"
+          >
+            <RefreshCw className={`h-4 w-4 ${checkingUpdate ? 'animate-spin' : ''}`} />
+            {checkingUpdate ? 'চেক করা হচ্ছে...' : 'আপডেট চেক করুন'}
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleExport()}
+            className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-60"
+          >
+            <Download className="h-3.5 w-3.5" />
+            আপডেটের আগে ব্যাকআপ নিন
+          </button>
+          <a
+            href={GITHUB_RELEASES_PAGE_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50"
+          >
+            <ExternalLink className="h-3.5 w-3.5" />
+            GitHub Releases
+          </a>
+        </div>
+
+        {downloadingUpdate && (
+          <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-3.5 space-y-2">
+            <div className="flex items-center justify-between text-xs font-medium text-emerald-950">
+              <span>নতুন APK ডাউনলোড হচ্ছে...</span>
+              <span className="tabular-nums">
+                {downloadProgress && downloadProgress.percent >= 0
+                  ? `${toBnDigits(downloadProgress.percent)}%`
+                  : downloadProgress
+                  ? formatBytesMb(downloadProgress.receivedBytes)
+                  : '০%'}
+              </span>
+            </div>
+            <div className="w-full h-2 bg-emerald-100 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-emerald-800 transition-all duration-150"
+                style={{
+                  width: `${
+                    downloadProgress && downloadProgress.percent >= 0
+                      ? Math.max(4, downloadProgress.percent)
+                      : 35
+                  }%`,
+                }}
+              />
+            </div>
+          </div>
+        )}
 
         {updateStatus?.kind === 'up-to-date' && (
           <div className="bg-emerald-50 border border-emerald-200 rounded-lg px-3.5 py-2.5 text-xs text-emerald-950 flex items-center gap-2">
             <CheckCircle2 className="h-4 w-4 text-emerald-800 shrink-0" />
-            <span>আপনি সর্বশেষ ভার্সন (v{APP_VERSION}) ব্যবহার করছেন।</span>
+            <span>
+              আপনি সর্বশেষ ভার্সন (v{installedApp.version}, Build {toBnDigits(installedApp.versionCode)}) ব্যবহার করছেন।
+            </span>
+          </div>
+        )}
+
+        {updateStatus?.kind === 'installer-ready' && (
+          <div className="bg-emerald-50 border border-emerald-200 rounded-lg px-3.5 py-3 text-xs text-emerald-950 space-y-2.5">
+            <div className="flex items-start gap-2">
+              <CheckCircle2 className="h-4 w-4 text-emerald-800 shrink-0 mt-0.5" />
+              <span>
+                {updateStatus.needsPermission || needsInstallPermission
+                  ? 'নতুন APK ডাউনলোড ও যাচাই সম্পন্ন হয়েছে। Android সেটিংসে "Install unknown apps" অনুমতি চালু করে নিচের বাটনে চাপ দিন।'
+                  : 'নতুন APK ডাউনলোড ও যাচাই সম্পন্ন হয়েছে। Android Package Installer চালু না হলে নিচের বাটনে চাপ দিন।'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleReopenInstaller()}
+              className="min-h-[40px] inline-flex items-center gap-1.5 px-4 text-xs font-semibold text-white bg-emerald-900 rounded-lg hover:bg-emerald-950"
+            >
+              <Smartphone className="h-3.5 w-3.5" />
+              ইনস্টলার আবার খুলুন
+            </button>
           </div>
         )}
 
@@ -580,6 +867,18 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
             <div>
               <div className="text-sm font-semibold text-emerald-950">
                 নতুন আপডেট পাওয়া গেছে: v{updateStatus.manifest.version}
+                {updateStatus.manifest.versionCode > 0 && (
+                  <span className="font-normal text-xs text-emerald-900">
+                    {' '}
+                    (Build {toBnDigits(updateStatus.manifest.versionCode)})
+                  </span>
+                )}
+                {updateStatus.manifest.apkSizeBytes ? (
+                  <span className="font-normal text-xs text-slate-600">
+                    {' '}
+                    · {formatBytesMb(updateStatus.manifest.apkSizeBytes)}
+                  </span>
+                ) : null}
               </div>
               {updateStatus.manifest.releaseNotes && (
                 <p className="text-xs text-slate-700 mt-1 whitespace-pre-line">
@@ -587,18 +886,30 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
                 </p>
               )}
             </div>
-            <div className="text-[11px] text-slate-600">
-              নিরাপদ আপডেট: একই Application ID ও Signing Key থাকলে আপনার পুরোনো সব বিক্রয় ও মূল্য অক্ষত থাকবে। তবুও আপডেটের আগে একটি JSON ব্যাকআপ নেওয়ার পরামর্শ দেওয়া হয়।
+            <div className="bg-amber-50/90 border border-amber-200 rounded-lg px-3 py-2 text-[11px] text-amber-950 flex items-start gap-2">
+              <AlertTriangle className="h-3.5 w-3.5 text-amber-700 shrink-0 mt-0.5" />
+              <span>
+                সতর্কতা: একই Application ID ও Signing Key থাকায় পুরোনো ডাটা অক্ষত থাকবে। তবুও আপডেট শুরু করার আগে অবশ্যই একটি <strong>JSON ব্যাকআপ</strong> ডাউনলোড করে রাখুন।
+              </span>
             </div>
             <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={downloadingUpdate}
+                onClick={() => setBackupWarningManifest(updateStatus.manifest)}
+                className="min-h-[42px] inline-flex items-center gap-1.5 px-4 text-xs font-semibold text-white bg-emerald-900 rounded-lg hover:bg-emerald-950 disabled:opacity-60"
+              >
+                <Download className="h-3.5 w-3.5" />
+                {isNativeAndroid() ? 'ডাউনলোড ও আপডেট করুন' : 'আপডেট নির্দেশনা দেখুন'}
+              </button>
               <a
                 href={updateStatus.manifest.apkUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="min-h-[42px] inline-flex items-center gap-1.5 px-4 text-xs font-semibold text-white bg-emerald-900 rounded-lg hover:bg-emerald-950"
+                className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 text-xs font-medium text-emerald-950 bg-white border border-emerald-900/20 rounded-lg hover:bg-emerald-50"
               >
                 <ExternalLink className="h-3.5 w-3.5" />
-                নতুন APK ডাউনলোড ও ইনস্টল করুন
+                ব্রাউজার থেকে ডাউনলোড
               </a>
             </div>
           </div>
@@ -733,6 +1044,92 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
         onConfirm={() => void handleConfirmReset()}
         onCancel={() => setConfirmResetOpen(false)}
       />
+
+      {/* Pre-update JSON backup warning dialog */}
+      {backupWarningManifest && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="update-backup-warning-title"
+        >
+          <div className="w-full max-w-md max-h-[calc(100dvh-2rem)] overflow-y-auto bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-xl bg-amber-50 text-amber-700 shrink-0">
+                <AlertTriangle className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <h3
+                  id="update-backup-warning-title"
+                  className="text-base font-bold text-slate-900"
+                >
+                  আপডেটের আগে JSON ব্যাকআপ নিন
+                </h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  <strong>v{backupWarningManifest.version}</strong> ইনস্টল করার আগে আপনার{' '}
+                  {toBnDigits(sales.length)}টি বিক্রয় ও {toBnDigits(priceEntries.length)}টি মূল্যের তথ্য সুরক্ষিত রাখতে একটি JSON ব্যাকআপ সংরক্ষণ করার পরামর্শ দেওয়া হচ্ছে।
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 text-xs text-slate-700 space-y-0.5">
+              <div>সর্বশেষ ব্যাকআপ: {formatBackupAge(settings.lastBackupAt)}</div>
+              {needsBackupHint ? (
+                <div className="text-amber-800 font-medium">
+                  সতর্কতা: সর্বশেষ ব্যাকআপের পর নতুন তথ্য যোগ বা পরিবর্তন হয়েছে।
+                </div>
+              ) : (
+                <div className="text-emerald-800 font-medium">
+                  আপনার বর্তমান তথ্যের ব্যাকআপ নেওয়া আছে।
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-col gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleExport()}
+                className="min-h-[44px] w-full inline-flex items-center justify-center gap-2 px-4 text-sm font-semibold text-emerald-950 bg-emerald-50 border border-emerald-900/20 rounded-xl hover:bg-emerald-100 disabled:opacity-60"
+              >
+                <Download className="h-4 w-4" />
+                {busy ? 'ব্যাকআপ সংরক্ষিত হচ্ছে...' : 'আগে JSON ব্যাকআপ নিন'}
+              </button>
+
+              {isNativeAndroid() ? (
+                <button
+                  type="button"
+                  disabled={downloadingUpdate}
+                  onClick={() => void handleStartApkDownloadAndInstall(backupWarningManifest)}
+                  className="min-h-[44px] w-full inline-flex items-center justify-center gap-2 px-4 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-950 disabled:opacity-60"
+                >
+                  <Smartphone className="h-4 w-4" />
+                  ডাউনলোড ও আপডেট শুরু করুন
+                </button>
+              ) : (
+                <a
+                  href={backupWarningManifest.apkUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => setBackupWarningManifest(null)}
+                  className="min-h-[44px] w-full inline-flex items-center justify-center gap-2 px-4 text-sm font-semibold text-white bg-emerald-900 rounded-xl hover:bg-emerald-950"
+                >
+                  <ExternalLink className="h-4 w-4" />
+                  ব্রাউজার থেকে APK ডাউনলোড করুন
+                </a>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setBackupWarningManifest(null)}
+                className="min-h-[40px] w-full px-4 text-xs font-medium text-slate-600 hover:text-slate-900"
+              >
+                বাতিল
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

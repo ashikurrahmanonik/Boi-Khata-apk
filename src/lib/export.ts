@@ -290,18 +290,48 @@ export function validateAndPreviewBackup(
   };
 }
 
+const ALLOWED_UPDATE_HOSTS = new Set([
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'raw.githubusercontent.com',
+]);
+
+export function isAllowedGitHubHttpsUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return parsed.protocol === 'https:' && ALLOWED_UPDATE_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 export function validateUpdateManifest(raw: unknown): UpdateManifest | null {
   if (!isObject(raw)) return null;
   if (typeof raw.version !== 'string' || !raw.version.trim()) return null;
-  if (typeof raw.apkUrl !== 'string' || !/^https?:\/\//i.test(raw.apkUrl)) return null;
+  if (typeof raw.apkUrl !== 'string') return null;
+  const apkUrl = raw.apkUrl.trim();
+  if (!isAllowedGitHubHttpsUrl(apkUrl)) return null;
+
+  const parsedCode = Number(raw.versionCode);
+  const parsedSize = Number(raw.apkSizeBytes);
+  const sha256 =
+    typeof raw.sha256 === 'string' && /^[a-fA-F0-9]{64}$/.test(raw.sha256.trim())
+      ? raw.sha256.trim().toLowerCase()
+      : undefined;
+
   return {
-    version: raw.version.trim(),
-    versionCode: Number(raw.versionCode) || 0,
+    version: raw.version.trim().replace(/^v/i, ''),
+    versionCode: Number.isFinite(parsedCode) && parsedCode > 0 ? Math.floor(parsedCode) : 0,
     releaseNotes: typeof raw.releaseNotes === 'string' ? raw.releaseNotes : '',
-    apkUrl: raw.apkUrl.trim(),
+    apkUrl,
     minSupportedVersion:
-      typeof raw.minSupportedVersion === 'string' ? raw.minSupportedVersion : '1.0.0',
+      typeof raw.minSupportedVersion === 'string' && raw.minSupportedVersion.trim()
+        ? raw.minSupportedVersion.trim()
+        : '1.0.0',
     publishedAt: typeof raw.publishedAt === 'string' ? raw.publishedAt : undefined,
+    apkSizeBytes: Number.isFinite(parsedSize) && parsedSize > 0 ? Math.floor(parsedSize) : undefined,
+    sha256,
   };
 }
 
