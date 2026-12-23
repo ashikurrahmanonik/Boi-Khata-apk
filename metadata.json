@@ -1,0 +1,6 @@
+{
+  "name": "BoiKhata — Book Management & Pricing",
+  "description": "Mobile-first personal book sales, pricing management, printable A5/A4 reports, shop wall price list, and JSON backup system.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
